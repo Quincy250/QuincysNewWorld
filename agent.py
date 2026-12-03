@@ -6,7 +6,7 @@ from groq import Groq
 
 # ====================== CONFIG ======================
 API_KEY = os.getenv("GROQ_API_KEY")
-MODEL = "openai/gpt-oss-20b"
+MODEL = "qwen/qwen3.8-27b"
 STATE_FILE = "agent_state.json"
 CYCLE_SECONDS = 60
 
