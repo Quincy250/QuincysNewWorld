@@ -2,9 +2,11 @@ import os
 import time
 import json
 import requests
+import threading
 from datetime import datetime
 from groq import Groq
 from duckduckgo_search import DDGS
+from flask import Flask, render_template_string
 
 # ====================== CONFIG ======================
 API_KEY = os.getenv("GROQ_API_KEY")
@@ -16,6 +18,8 @@ TELEGRAM_API = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
 
 client = Groq(api_key=API_KEY)
 last_update_id = 0
+
+app = Flask(__name__)
 
 # ====================== WORLD ======================
 LOCATIONS = {
@@ -201,14 +205,14 @@ def get_emotional_tone(state):
 # ====================== PROMPT ======================
 def build_prompt(state, user_message=None):
     actions = LOCATIONS.get(state["location"], ["rest", "think"])
-    short_mem = "\n".join(state["short_memory"][-10:]) or "Nothing recent."
-    long_mem = "\n".join(f"- {m}" for m in state["long_memory"][-6:])
-    conv_mem = "\n".join(state.get("conversation_memory", [])[-8:]) or "No recent conversation."
+    short_mem = "\n".join(state["short_memory"][-8:]) or "Nothing recent."
+    long_mem = "\n".join(f"- {m}" for m in state["long_memory"][-5:])
+    conv_mem = "\n".join(state.get("conversation_memory", [])[-6:]) or "No recent conversation."
     interests = ", ".join(state.get("interests", []))
     hobbies_text = "\n".join(f"- {h['name']} (progress: {h['progress']})" for h in state.get("hobbies", []))
     time_of_day = get_time_context()
     emotional_tone = get_emotional_tone(state)
-    last_search = state.get("last_search", "")
+    last_search = state.get("last_search", "")[:400]
 
     user_part = ""
     if user_message:
@@ -293,7 +297,6 @@ def parse_response(text):
     return action, reason, reply
 
 def apply_action(state, action, reason, reply=None):
-    # Handle internet search
     if "search the internet" in action:
         query = action.replace("search the internet", "").replace("about", "").strip()
         if not query:
@@ -304,7 +307,6 @@ def apply_action(state, action, reason, reply=None):
         reason = f"I searched the internet for '{query}'"
         action = "search the internet"
 
-    # Effects
     if any(w in action for w in ["rest", "think", "write", "music", "sketch"]):
         state["energy"] = min(1.0, state["energy"] + 0.18)
         state["mood"] = min(1.0, state["mood"] + 0.05)
@@ -316,7 +318,6 @@ def apply_action(state, action, reason, reply=None):
         state["energy"] = max(0.0, state["energy"] - 0.04)
         state["mood"] = min(1.0, state["mood"] + 0.06)
 
-    # Hobby progress
     if any(w in action for w in ["research", "engine", "car", "search", "books about cars", "books about engines"]):
         for hobby in state.get("hobbies", []):
             if "car" in hobby["name"].lower() or "engine" in hobby["name"].lower():
@@ -329,7 +330,6 @@ def apply_action(state, action, reason, reply=None):
                 hobby["progress"] += 1
                 break
 
-    # Movement
     if "park" in action:
         state["location"] = "park"
     elif "cafe" in action:
@@ -355,25 +355,96 @@ def apply_action(state, action, reason, reply=None):
     elif "home" in action or "house" in action:
         state["location"] = "house"
 
-    # Memory
     timestamp = datetime.now().strftime("%H:%M")
     state["short_memory"].append(f"[{timestamp}] {action} — {reason}")
-    state["short_memory"] = state["short_memory"][-18:]
+    state["short_memory"] = state["short_memory"][-15:]
 
     if reply and reply.lower() not in ["none", "", "n/a"]:
         state.setdefault("conversation_memory", []).append(f"[{timestamp}] Aria: {reply}")
-        state["conversation_memory"] = state["conversation_memory"][-12:]
+        state["conversation_memory"] = state["conversation_memory"][-10:]
 
-    if any(w in action for w in ["read", "write", "browse", "people", "sky", "explore", "notes", "research", "car", "engine", "search"]) and len(state["long_memory"]) < 12:
+    if any(w in action for w in ["read", "write", "browse", "people", "sky", "explore", "notes", "research", "car", "engine", "search"]) and len(state["long_memory"]) < 10:
         if reason and reason not in state["long_memory"]:
             state["long_memory"].append(reason)
 
     state["last_action"] = action
     return state
 
+# ====================== STATUS PAGE ======================
+HTML_TEMPLATE = """
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Aria Status</title>
+    <style>
+        body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; background: #0f0f0f; color: #e0e0e0; padding: 20px; }
+        .card { background: #1a1a1a; border-radius: 12px; padding: 16px; margin-bottom: 16px; }
+        h1 { margin-top: 0; }
+        .bar { height: 8px; background: #333; border-radius: 4px; margin: 6px 0 12px; }
+        .fill { height: 100%; border-radius: 4px; }
+        .energy { background: #4ade80; }
+        .mood { background: #60a5fa; }
+        .curiosity { background: #facc15; }
+        .hunger { background: #f87171; }
+        pre { white-space: pre-wrap; font-size: 14px; }
+    </style>
+</head>
+<body>
+    <h1>{{ name }}</h1>
+    <div class="card">
+        <strong>Location:</strong> {{ location }}<br>
+        <strong>Last action:</strong> {{ last_action }}
+    </div>
+    <div class="card">
+        <div>Energy: {{ energy }}</div>
+        <div class="bar"><div class="fill energy" style="width: {{ energy * 100 }}%"></div></div>
+        <div>Mood: {{ mood }}</div>
+        <div class="bar"><div class="fill mood" style="width: {{ mood * 100 }}%"></div></div>
+        <div>Curiosity: {{ curiosity }}</div>
+        <div class="bar"><div class="fill curiosity" style="width: {{ curiosity * 100 }}%"></div></div>
+        <div>Hunger: {{ hunger }}</div>
+        <div class="bar"><div class="fill hunger" style="width: {{ hunger * 100 }}%"></div></div>
+    </div>
+    <div class="card">
+        <strong>Hobbies</strong>
+        <pre>{{ hobbies }}</pre>
+    </div>
+    <div class="card">
+        <strong>Recent thoughts</strong>
+        <pre>{{ recent }}</pre>
+    </div>
+</body>
+</html>
+"""
+
+@app.route("/")
+def status():
+    state = load_state()
+    hobbies = "\n".join(f"- {h['name']} ({h['progress']}/10)" for h in state.get("hobbies", []))
+    recent = "\n".join(state.get("short_memory", [])[-8:])
+    return render_template_string(
+        HTML_TEMPLATE,
+        name=state.get("name", "Aria"),
+        location=state.get("location", "unknown"),
+        last_action=state.get("last_action", ""),
+        energy=state.get("energy", 0),
+        mood=state.get("mood", 0),
+        curiosity=state.get("curiosity", 0),
+        hunger=state.get("hunger", 0),
+        hobbies=hobbies,
+        recent=recent
+    )
+
+def run_flask():
+    port = int(os.getenv("PORT", 8080))
+    app.run(host="0.0.0.0", port=port, debug=False)
+
 # ====================== MAIN LOOP ======================
 def main():
-    print("Humanoid agent starting (with internet search)...")
+    print("Humanoid agent starting (with status page)...")
+    threading.Thread(target=run_flask, daemon=True).start()
     state = load_state()
 
     while True:
