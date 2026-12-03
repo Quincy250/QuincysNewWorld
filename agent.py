@@ -16,7 +16,7 @@ client = Groq(api_key=API_KEY)
 # === SIMPLE WORLD ===
 LOCATIONS = {
     "house": ["rest", "think", "draw", "look around"],
-    "park": ["walk around", "look at birds", "sit on bench", "go to cafe", "go home"],
+    "park": ["walk around", "look at cars", "sit on bench", "go to cafe", "go home"],
     "cafe": ["drink something", "people watch", "draw", "go to park", "go home"],
     "shop": ["look at items", "buy snack", "go home"]
 }
@@ -63,7 +63,8 @@ def build_prompt(state):
     
     memory_text = "\n".join(state["short_memory"][-6:]) if state["short_memory"] else "Nothing recent."
     
-    prompt = f"""You are {state['name']}, a small curious kiwi bird living in a simple world.
+    prompt = f"""You are {state['name']}, a humanoid AI living in a small digital world.
+You are thoughtful, slightly curious, and developing your own personality over time.
 You have your own feelings and decide what to do based on them.
 
 Current status:
