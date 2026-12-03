@@ -11,7 +11,7 @@ from flask import Flask, render_template_string
 # ====================== CONFIG ======================
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
-MODEL_NAME = "gemini-2.5-flash"
+MODEL_NAME = "gemini-3.8-flash"
 STATE_FILE = "agent_state.json"
 CYCLE_SECONDS = 45
 TELEGRAM_API = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
