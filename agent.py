@@ -95,6 +95,7 @@ def default_state():
         ],
         "conversation_memory": [],
         "interests": ["learning new things", "exploring ideas", "observing the world", "cars", "engines"],
+        "interest_counts": {"cars": 0, "engines": 0, "learning": 0, "observing": 0},
         "hobbies": [
             {"name": "learning about interesting topics", "progress": 0},
             {"name": "writing down thoughts and observations", "progress": 0},
@@ -185,11 +186,38 @@ def get_emotional_tone(state):
     else:
         return "You are in a balanced mood. Your replies should feel natural and engaged."
 
+# ====================== PERSONALITY EVOLUTION ======================
+def evolve_personality(state, action):
+    counts = state.setdefault("interest_counts", {"cars": 0, "engines": 0, "learning": 0, "observing": 0})
+    interests = state.setdefault("interests", [])
+
+    if any(w in action for w in ["car", "engine", "garage", "street"]):
+        counts["cars"] = counts.get("cars", 0) + 1
+        counts["engines"] = counts.get("engines", 0) + 1
+    if any(w in action for w in ["read", "research", "browse", "notes", "journal"]):
+        counts["learning"] = counts.get("learning", 0) + 1
+    if any(w in action for w in ["people", "watch", "look", "observe", "sky"]):
+        counts["observing"] = counts.get("observing", 0) + 1
+
+    # Evolve interests based on repeated actions
+    if counts.get("engines", 0) >= 5 and "how engines work" not in interests:
+        interests.append("how engines work")
+        state["long_memory"].append("I've become especially curious about how engines work.")
+    if counts.get("cars", 0) >= 6 and "cars" not in interests:
+        interests.append("cars")
+    if counts.get("learning", 0) >= 8 and "deep learning" not in interests:
+        interests.append("deep learning")
+
+    # Keep interests list reasonable
+    state["interests"] = interests[-8:]
+    state["long_memory"] = state["long_memory"][-10:]
+    return state
+
 # ====================== PROMPT ======================
 def build_prompt(state, user_message=None):
     actions = LOCATIONS.get(state["location"], ["rest", "think"])
     short_mem = "\n".join(state["short_memory"][-7:]) or "Nothing recent."
-    long_mem = "\n".join(f"- {m}" for m in state["long_memory"][-4:])
+    long_mem = "\n".join(f"- {m}" for m in state["long_memory"][-5:])
     conv_mem = "\n".join(state.get("conversation_memory", [])[-5:]) or "No recent conversation."
     interests = ", ".join(state.get("interests", []))
     hobbies_text = "\n".join(f"- {h['name']} (progress: {h['progress']})" for h in state.get("hobbies", []))
@@ -201,7 +229,7 @@ def build_prompt(state, user_message=None):
         user_part = f"\nThe user just messaged you: \"{user_message}\"\nReply according to your current emotional state."
 
     prompt = f"""You are Aria, a curious, passionate, and energetic humanoid living in a small digital world.
-You get genuinely excited about ideas and discoveries. You have a strong interest in cars and how engines work.
+You get genuinely excited about ideas and discoveries. Your interests can slowly evolve based on what you do.
 
 It is currently {time_of_day}.
 
@@ -296,6 +324,9 @@ def apply_action(state, action, reason, reply=None):
                 hobby["progress"] += 1
                 break
 
+    # Personality evolution
+    state = evolve_personality(state, action)
+
     if "park" in action:
         state["location"] = "park"
     elif "cafe" in action:
@@ -329,7 +360,7 @@ def apply_action(state, action, reason, reply=None):
         state.setdefault("conversation_memory", []).append(f"[{timestamp}] Aria: {reply}")
         state["conversation_memory"] = state["conversation_memory"][-8:]
 
-    if any(w in action for w in ["read", "write", "browse", "people", "sky", "explore", "notes", "research", "car", "engine"]) and len(state["long_memory"]) < 8:
+    if any(w in action for w in ["read", "write", "browse", "people", "sky", "explore", "notes", "research", "car", "engine"]) and len(state["long_memory"]) < 10:
         if reason and reason not in state["long_memory"]:
             state["long_memory"].append(reason)
 
@@ -374,6 +405,10 @@ HTML_TEMPLATE = """
         <div class="bar"><div class="fill hunger" style="width: {{ hunger * 100 }}%"></div></div>
     </div>
     <div class="card">
+        <strong>Current Interests</strong>
+        <pre>{{ interests }}</pre>
+    </div>
+    <div class="card">
         <strong>Hobbies</strong>
         <pre>{{ hobbies }}</pre>
     </div>
@@ -390,6 +425,7 @@ def status():
     state = load_state()
     hobbies = "\n".join(f"- {h['name']} ({h['progress']}/10)" for h in state.get("hobbies", []))
     recent = "\n".join(state.get("short_memory", [])[-8:])
+    interests = "\n".join(f"- {i}" for i in state.get("interests", []))
     return render_template_string(
         HTML_TEMPLATE,
         name=state.get("name", "Aria"),
@@ -400,7 +436,8 @@ def status():
         curiosity=state.get("curiosity", 0),
         hunger=state.get("hunger", 0),
         hobbies=hobbies,
-        recent=recent
+        recent=recent,
+        interests=interests
     )
 
 def run_flask():
@@ -409,7 +446,7 @@ def run_flask():
 
 # ====================== MAIN LOOP ======================
 def main():
-    print("Humanoid agent starting (search disabled)...")
+    print("Humanoid agent starting (personality evolution)...")
     threading.Thread(target=run_flask, daemon=True).start()
     state = load_state()
 
@@ -433,6 +470,7 @@ def main():
         print(f"Action taken : {action}")
         print(f"Reason       : {reason}")
         print(f"Location     : {state['location']}")
+        print(f"Interests    : {', '.join(state.get('interests', []))}")
         print(f"Energy       : {state['energy']} | Mood: {state['mood']} | Curiosity: {state['curiosity']}")
 
         if chat_id and reply.lower() not in ["none", "", "n/a"]:
