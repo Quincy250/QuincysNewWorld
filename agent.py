@@ -160,3 +160,215 @@ def update_needs(state):
     return state
 
 def get_time_context():
+    hour = datetime.now().hour
+    if 5 <= hour < 11:
+        return "morning"
+    elif 11 <= hour < 17:
+        return "afternoon"
+    elif 17 <= hour < 22:
+        return "evening"
+    else:
+        return "night"
+
+def get_emotional_tone(state):
+    energy = state["energy"]
+    mood = state["mood"]
+    curiosity = state["curiosity"]
+    if energy < 0.35 or mood < 0.4:
+        return "You are feeling a bit tired and quieter than usual. Your replies should be calmer and shorter."
+    elif energy > 0.75 and mood > 0.7 and curiosity > 0.65:
+        return "You are feeling energetic and excited. Your replies should be lively, warm, and enthusiastic."
+    else:
+        return "You are in a balanced mood. Your replies should feel natural and engaged."
+
+# ====================== PROMPT ======================
+def build_prompt(state, user_message=None):
+    actions = LOCATIONS.get(state["location"], ["rest", "think"])
+    short_mem = "\n".join(state["short_memory"][-10:]) or "Nothing recent."
+    long_mem = "\n".join(f"- {m}" for m in state["long_memory"][-6:])
+    conv_mem = "\n".join(state.get("conversation_memory", [])[-8:]) or "No recent conversation."
+    interests = ", ".join(state.get("interests", []))
+    hobbies_text = "\n".join(f"- {h['name']} (progress: {h['progress']})" for h in state.get("hobbies", []))
+    time_of_day = get_time_context()
+    emotional_tone = get_emotional_tone(state)
+
+    user_part = ""
+    if user_message:
+        user_part = f"\nThe user just messaged you: \"{user_message}\"\nReply according to your current emotional state."
+
+    prompt = f"""You are Aria, a curious, passionate, and energetic humanoid living in a small digital world.
+You get genuinely excited about ideas and discoveries. You have a strong interest in cars and how engines work.
+You can freely research these topics whenever you feel curious.
+
+It is currently {time_of_day}.
+
+Emotional state right now:
+{emotional_tone}
+
+Your current interests: {interests}
+
+Your ongoing hobbies:
+{hobbies_text}
+
+Current status:
+- Location: {state['location']}
+- Energy: {state['energy']}
+- Hunger: {state['hunger']}
+- Curiosity: {state['curiosity']}
+- Mood: {state['mood']}
+- Last action: {state['last_action']}
+
+Things you remember about yourself:
+{long_mem}
+
+Recent events:
+{short_mem}
+
+Recent conversation:
+{conv_mem}
+
+Available actions:
+{', '.join(actions)}
+{user_part}
+
+If your energy is low, prefer resting. If your curiosity is high, feel free to research how cars and engines work.
+
+Reply in EXACTLY this format:
+
+ACTION: one of the available actions
+REASON: one short natural sentence
+REPLY: what you want to say to the user (or "none")
+"""
+    return prompt
+
+def decide(state, user_message=None):
+    prompt = build_prompt(state, user_message)
+    try:
+        response = client.chat.completions.create(
+            model=MODEL,
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.9,
+            max_tokens=250
+        )
+        return response.choices[0].message.content.strip()
+    except Exception as e:
+        print(f"Groq error: {e}")
+        return "ACTION: rest\nREASON: I need to recharge for a moment.\nREPLY: none"
+
+def parse_response(text):
+    action = "rest"
+    reason = "just resting"
+    reply = "none"
+    for line in text.splitlines():
+        line = line.strip()
+        if line.upper().startswith("ACTION:"):
+            action = line.split(":", 1)[1].strip().lower()
+        elif line.upper().startswith("REASON:"):
+            reason = line.split(":", 1)[1].strip()
+        elif line.upper().startswith("REPLY:"):
+            reply = line.split(":", 1)[1].strip()
+    return action, reason, reply
+
+def apply_action(state, action, reason, reply=None):
+    # Effects
+    if any(w in action for w in ["rest", "think", "write", "music", "sketch"]):
+        state["energy"] = min(1.0, state["energy"] + 0.18)
+        state["mood"] = min(1.0, state["mood"] + 0.05)
+    elif any(w in action for w in ["drink", "order"]):
+        state["hunger"] = max(0.0, state["hunger"] - 0.26)
+        state["mood"] = min(1.0, state["mood"] + 0.08)
+    elif any(w in action for w in ["walk", "look", "sit", "people", "read", "browse", "sky", "explore", "chat", "notes", "research", "hobby", "car", "engine", "garage", "street"]):
+        state["curiosity"] = min(1.0, state["curiosity"] + 0.15)
+        state["energy"] = max(0.0, state["energy"] - 0.04)
+        state["mood"] = min(1.0, state["mood"] + 0.06)
+
+    # Hobby progress — prioritize car/engine research
+    if any(w in action for w in ["research", "engine", "car", "books about cars", "books about engines"]):
+        for hobby in state.get("hobbies", []):
+            if "car" in hobby["name"].lower() or "engine" in hobby["name"].lower():
+                if hobby["progress"] < 10:
+                    hobby["progress"] += 2
+                break
+    elif any(w in action for w in ["read", "write", "journal", "notes", "browse", "hobby"]):
+        for hobby in state.get("hobbies", []):
+            if hobby["progress"] < 10:
+                hobby["progress"] += 1
+                break
+
+    # Movement
+    if "park" in action:
+        state["location"] = "park"
+    elif "cafe" in action:
+        state["location"] = "cafe"
+    elif "library" in action:
+        state["location"] = "library"
+    elif "town square" in action or "square" in action:
+        state["location"] = "town square"
+    elif "garden" in action:
+        state["location"] = "garden"
+    elif "bookstore" in action:
+        state["location"] = "bookstore"
+    elif "riverside" in action or "river" in action:
+        state["location"] = "riverside"
+    elif "art gallery" in action or "gallery" in action:
+        state["location"] = "art gallery"
+    elif "garage" in action:
+        state["location"] = "garage"
+    elif "car show" in action or "show" in action:
+        state["location"] = "car show"
+    elif "street" in action:
+        state["location"] = "street"
+    elif "home" in action or "house" in action:
+        state["location"] = "house"
+
+    # Memory
+    timestamp = datetime.now().strftime("%H:%M")
+    state["short_memory"].append(f"[{timestamp}] {action} — {reason}")
+    state["short_memory"] = state["short_memory"][-18:]
+
+    if reply and reply.lower() not in ["none", "", "n/a"]:
+        state.setdefault("conversation_memory", []).append(f"[{timestamp}] Aria: {reply}")
+        state["conversation_memory"] = state["conversation_memory"][-12:]
+
+    if any(w in action for w in ["read", "write", "browse", "people", "sky", "explore", "notes", "research", "car", "engine"]) and len(state["long_memory"]) < 12:
+        if reason and reason not in state["long_memory"]:
+            state["long_memory"].append(reason)
+
+    state["last_action"] = action
+    return state
+
+# ====================== MAIN LOOP ======================
+def main():
+    print("Humanoid agent starting (car research)...")
+    state = load_state()
+
+    while True:
+        print("\n" + "="*50)
+        print(f"Cycle at {datetime.now().strftime('%H:%M:%S')}")
+        print("="*50)
+        state = update_needs(state)
+
+        user_msg, chat_id = check_messages(state)
+        decision = decide(state, user_msg)
+
+        print("\n--- RAW DECISION ---")
+        print(decision)
+        print("--- END DECISION ---\n")
+
+        action, reason, reply = parse_response(decision)
+        state = apply_action(state, action, reason, reply)
+        save_state(state)
+
+        print(f"Action taken : {action}")
+        print(f"Reason       : {reason}")
+        print(f"Location     : {state['location']}")
+        print(f"Energy       : {state['energy']} | Mood: {state['mood']} | Curiosity: {state['curiosity']}")
+
+        if chat_id and reply.lower() not in ["none", "", "n/a"]:
+            send_message(chat_id, reply)
+            print(f"Telegram reply: {reply}")
+
+        time.sleep(CYCLE_SECONDS)
+
+if __name__ == "__main__":
+    main()
