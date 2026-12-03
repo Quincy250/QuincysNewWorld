@@ -11,7 +11,7 @@ from flask import Flask, render_template_string
 # ====================== CONFIG ======================
 API_KEY = os.getenv("GROQ_API_KEY")
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
-MODEL = "llama-3.3-70b-versatile"
+MODEL = "llama-3.1-8b-instant"
 STATE_FILE = "agent_state.json"
 CYCLE_SECONDS = 40
 TELEGRAM_API = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
