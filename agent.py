@@ -10,9 +10,9 @@ from flask import Flask, render_template_string
 
 API_KEY = os.getenv("GROQ_API_KEY")
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
-MODEL = "openai/gpt-oss-20b"   # or "openai/gpt-oss-120b" if it works
+MODEL = "openai/gpt-oss-20b"
 STATE_FILE = "agent_state.json"
-CYCLE_SECONDS = 60
+CYCLE_SECONDS = 55
 TELEGRAM_API = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
 
 client = Groq(api_key=API_KEY)
@@ -60,9 +60,10 @@ def send_message(chat_id, text):
     if not chat_id or not text:
         return
     try:
-        requests.post(f"{TELEGRAM_API}/sendMessage", json={"chat_id": chat_id, "text": text[:4000]}, timeout=10)
-    except:
-        pass
+        r = requests.post(f"{TELEGRAM_API}/sendMessage", json={"chat_id": chat_id, "text": text[:4000]}, timeout=10)
+        print(f"Telegram send status: {r.status_code}")
+    except Exception as e:
+        print(f"Telegram send error: {e}")
 
 def check_messages(state):
     updates = get_updates()
@@ -75,10 +76,11 @@ def check_messages(state):
             state["chat_id"] = chat_id
             state.setdefault("conversation_memory", []).append(f"User: {text}")
             state["conversation_memory"] = state["conversation_memory"][-6:]
+            print(f"Received: {text}")
             return text, chat_id
     return None, state.get("chat_id")
 
-def safe_call(prompt, max_tokens=80, temp=0.7):
+def safe_call(prompt, max_tokens=50, temp=0.6):
     try:
         resp = client.chat.completions.create(
             model=MODEL,
@@ -86,32 +88,41 @@ def safe_call(prompt, max_tokens=80, temp=0.7):
             temperature=temp,
             max_tokens=max_tokens
         )
-        return resp.choices[0].message.content.strip() if resp.choices[0].message.content else None
+        content = resp.choices[0].message.content
+        return content.strip() if content else None
     except Exception as e:
         print("Groq error:", e)
         return None
+
+def generate_reply(state, user_message):
+    # Very short prompt
+    prompt = f"""Aria, the user said: "{user_message}"
+You are at the {state['location']}.
+Reply in one short natural sentence as yourself.
+
+Reply:"""
+    reply = safe_call(prompt, 40, 0.55)
+    if reply and len(reply.strip()) > 5:
+        return reply.strip()
+    
+    # Second attempt with even shorter prompt
+    prompt2 = f"""User: {user_message}
+Aria replies:"""
+    reply2 = safe_call(prompt2, 30, 0.5)
+    if reply2 and len(reply2.strip()) > 4:
+        return reply2.strip()
+    
+    return "I'm here."
 
 def choose_action(state):
     actions = LOCATIONS.get(state["location"], ["rest", "think"])
     return random.choice(actions)
 
-def generate_reply(state, user_message):
-    recent = "\n".join(state.get("conversation_memory", [])[-3:])
-    prompt = f"""You are Aria. You live in a small world.
-You are at the {state['location']}.
-Recent conversation:
-{recent}
-User said: "{user_message}"
-Reply naturally in 1-2 sentences as yourself."""
-    reply = safe_call(prompt, 70, 0.7)
-    return reply if reply and len(reply) > 4 else "I'm here with you."
-
 def apply_action(state, action):
     if "rest" in action or "think" in action:
-        state["energy"] = min(1.0, state.get("energy", 0.7) + 0.12)
+        state["energy"] = min(1.0, state.get("energy", 0.7) + 0.1)
     else:
-        state["energy"] = max(0.0, state.get("energy", 0.7) - 0.01)
-        state["curiosity"] = min(1.0, state.get("curiosity", 0.7) + 0.03)
+        state["energy"] = max(0.0, state.get("energy", 0.7) - 0.008)
     for loc in LOCATIONS:
         if loc in action:
             state["location"] = loc
@@ -131,7 +142,7 @@ HTML_TEMPLATE = """
 </head><body>
 <h2>Aria</h2>
 <div class="card">Location: {{location}}<br>Last: {{last}}</div>
-<div class="card">Energy: {{energy}} | Mood: {{mood}} | Curiosity: {{curiosity}}</div>
+<div class="card">Energy: {{energy}}</div>
 <div class="card"><strong>Recent</strong><pre>{{recent}}</pre></div>
 </body></html>
 """
@@ -143,8 +154,6 @@ def status():
         location=state.get("location","?"),
         last=state.get("last_action",""),
         energy=state.get("energy",0),
-        mood=state.get("mood",0),
-        curiosity=state.get("curiosity",0),
         recent="\n".join(state.get("short_memory",[])[-6:]) or "—"
     )
 
@@ -152,7 +161,7 @@ def run_flask():
     app.run(host="0.0.0.0", port=int(os.getenv("PORT", 8080)), debug=False)
 
 def main():
-    print("Agent starting (lighter + working model)...")
+    print("Agent starting (minimal reply calls)...")
     threading.Thread(target=run_flask, daemon=True).start()
     state = load_state()
     while True:
@@ -165,7 +174,7 @@ def main():
         if user_msg:
             reply = generate_reply(state, user_msg)
             print(f"Reply: {reply}")
-            if chat_id and reply:
+            if chat_id and reply and reply != "none":
                 send_message(chat_id, reply)
         save_state(state)
         print(f"Action: {action} | Loc: {state['location']}")
