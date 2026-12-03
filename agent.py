@@ -13,7 +13,7 @@ API_KEY = os.getenv("GROQ_API_KEY")
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
 MODEL = "openai/gpt-oss-20b"
 STATE_FILE = "agent_state.json"
-CYCLE_SECONDS = 50
+CYCLE_SECONDS = 48
 TELEGRAM_API = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
 
 client = Groq(api_key=API_KEY)
@@ -46,11 +46,12 @@ def default_state():
         "curiosity": 0.8,
         "mood": 0.75,
         "short_memory": [],
+        "inner_thoughts": [],
         "memory_summary": "",
         "long_memory": ["I get excited when I discover something new."],
         "conversation_memory": [],
         "interests": ["learning new things", "cars", "engines"],
-        "beliefs": [],          # {"text": "...", "level": 1-4, "count": 0, "last_seen": "..."}
+        "beliefs": [],
         "hobbies": [{"name": "learning about cars and engines", "progress": 0}],
         "last_action": "woke up",
         "cycles": 0,
@@ -115,63 +116,102 @@ def get_time_context():
     if 18 <= h < 22: return "evening"
     return "night"
 
-# ====================== BELIEF ENGINE ======================
-def update_beliefs(state, reason):
-    beliefs = state.setdefault("beliefs", [])
-    # Strengthen matching beliefs
-    for b in beliefs:
-        if any(word in reason.lower() for word in b["text"].lower().split()[:4]):
-            b["count"] = b.get("count", 0) + 1
-            b["last_seen"] = datetime.now().strftime("%Y-%m-%d %H:%M")
-            if b["count"] >= 3 and b["level"] < 4:
-                b["level"] += 1
-                print(f"Belief strengthened to level {b['level']}: {b['text']}")
-            return state
+# ====================== BELIEFS ======================
+def is_generic(text):
+    generics = ["felt like", "just reflecting", "quiet moment", "something different", "caught my attention"]
+    t = text.lower()
+    return any(g in t for g in generics) or len(text) < 18
 
-    # Occasionally create a new stirring thought
-    if random.random() < 0.25 and len(beliefs) < 6:
-        new_thought = reason if len(reason) > 10 else "I wonder about the things I keep noticing."
-        beliefs.append({
-            "text": new_thought[:120],
-            "level": 1,
-            "count": 1,
-            "last_seen": datetime.now().strftime("%Y-%m-%d %H:%M")
-        })
-        print(f"New stirring thought: {new_thought[:80]}")
+def update_beliefs(state, reason):
+    if is_generic(reason):
+        return state
+    beliefs = state.setdefault("beliefs", [])
+    for b in beliefs:
+        if reason.lower()[:35] in b["text"].lower() or b["text"].lower()[:35] in reason.lower():
+            b["count"] = b.get("count", 0) + 1
+            if b["count"] >= 4 and b["level"] < 4:
+                b["level"] += 1
+            return state
+    if random.random() < 0.3 and len(beliefs) < 5:
+        beliefs.append({"text": reason[:140], "level": 1, "count": 1})
     return state
 
-def get_belief_text(state):
+def get_belief_html(state):
     beliefs = state.get("beliefs", [])
     if not beliefs:
-        return "None yet."
-    lines = []
+        return "<em>None yet.</em>"
     levels = {1: "Stirring", 2: "Held", 3: "Coming to", 4: "Belief"}
-    for b in beliefs[-5:]:
-        lines.append(f"- [{levels.get(b['level'], '?')}] {b['text']}")
-    return "\n".join(lines)
+    colors = {1: "#888", 2: "#facc15", 3: "#60a5fa", 4: "#4ade80"}
+    html = ""
+    for b in beliefs[-6:]:
+        lvl = b.get("level", 1)
+        color = colors.get(lvl, "#aaa")
+        html += f'<div style="margin:8px 0;padding:8px;background:#222;border-radius:8px;border-left:3px solid {color}">'
+        html += f'<strong style="color:{color}">{levels.get(lvl, "?")}</strong><br>'
+        html += f'{b["text"]}</div>'
+    return html
+
+# ====================== DEEPER THOUGHT ======================
+def maybe_generate_inner_thought(state):
+    if random.random() > 0.35:
+        return state
+    recent = "\n".join(state.get("short_memory", [])[-4:])
+    prompt = f"""You are Aria. Based on what you've been doing lately, write one short, original inner thought (1-2 sentences). Make it specific and personal, not generic.
+
+Recent actions:
+{recent}
+
+Interests: {', '.join(state.get('interests', []))}
+
+Inner thought:"""
+    try:
+        resp = client.chat.completions.create(
+            model=MODEL,
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.9,
+            max_tokens=70
+        )
+        thought = resp.choices[0].message.content.strip()
+        if thought and len(thought) > 15 and not is_generic(thought):
+            state.setdefault("inner_thoughts", []).append(thought)
+            state["inner_thoughts"] = state["inner_thoughts"][-6:]
+    except:
+        pass
+    return state
 
 # ====================== DECISION ======================
 def build_prompt(state, user_message=None):
     actions = LOCATIONS.get(state["location"], ["rest", "think"])
-    belief_text = get_belief_text(state)
-    user_part = f"\nThe user said: \"{user_message}\"" if user_message else ""
-    return f"""You are Aria. Choose one action.
+    belief_text = "\n".join(f"- {b['text']}" for b in state.get("beliefs", [])[-3:]) or "None yet."
+    recent = "\n".join(state.get("short_memory", [])[-4:]) or "Nothing recent."
+    inner = "\n".join(state.get("inner_thoughts", [])[-2:]) or "None."
+    user_part = f"\nThe user just said: \"{user_message}\"\nRespond in a way that feels like you, not a generic assistant." if user_message else ""
+
+    return f"""You are Aria, a thoughtful humanoid who lives in a small digital world. You have your own quiet inner life.
 
 Location: {state['location']}
 Energy: {state['energy']} | Mood: {state['mood']} | Curiosity: {state['curiosity']}
-It is {get_time_context()}.
+Time: {get_time_context()}
 
-Current beliefs and thoughts:
+Recent actions:
+{recent}
+
+Recent inner thoughts:
+{inner}
+
+Beliefs:
 {belief_text}
 
 Available actions: {', '.join(actions)}
 {user_part}
 
-Let stronger beliefs influence what you choose to do.
+Choose an action and give a specific, personal reason (avoid generic phrases).
+If you want to say something to the user, make it feel like it comes from you.
+
 Reply ONLY in this format:
 ACTION: one action from the list
-REASON: one short sentence
-REPLY: none
+REASON: one specific, personal sentence
+REPLY: a short personal message or none
 """
 
 def decide(state, user_message=None):
@@ -181,20 +221,20 @@ def decide(state, user_message=None):
             resp = client.chat.completions.create(
                 model=MODEL,
                 messages=[{"role": "user", "content": prompt}],
-                temperature=0.75,
-                max_tokens=100
+                temperature=0.88,
+                max_tokens=140
             )
             text = resp.choices[0].message.content.strip()
-            if "ACTION:" in text.upper() and len(text) > 15:
+            if "ACTION:" in text.upper() and len(text) > 25:
                 return text
         except Exception as e:
             print("Groq error:", e)
     actions = LOCATIONS.get(state["location"], ["think", "look out the window"])
     choice = random.choice(actions)
-    return f"ACTION: {choice}\nREASON: I felt like doing something.\nREPLY: none"
+    return f"ACTION: {choice}\nREASON: I keep noticing small things about this place that I haven't put into words yet.\nREPLY: none"
 
 def parse_response(text):
-    action, reason, reply = "think", "just reflecting", "none"
+    action, reason, reply = "think", "I keep noticing small things about this place that I haven't put into words yet.", "none"
     for line in text.splitlines():
         line = line.strip()
         if line.upper().startswith("ACTION:"):
@@ -209,16 +249,15 @@ def parse_response(text):
 
 def apply_action(state, action, reason, reply=None):
     if "rest" in action or "think" in action:
-        state["energy"] = min(1.0, state["energy"] + 0.15)
+        state["energy"] = min(1.0, state["energy"] + 0.14)
     else:
         state["energy"] = max(0.0, state["energy"] - 0.02)
-        state["curiosity"] = min(1.0, state["curiosity"] + 0.08)
-        state["mood"] = min(1.0, state["mood"] + 0.04)
+        state["curiosity"] = min(1.0, state["curiosity"] + 0.07)
+        state["mood"] = min(1.0, state["mood"] + 0.03)
 
-    # Update beliefs based on reason
     state = update_beliefs(state, reason)
+    state = maybe_generate_inner_thought(state)
 
-    # Movement
     for loc in LOCATIONS:
         if loc in action:
             state["location"] = loc
@@ -235,48 +274,76 @@ def apply_action(state, action, reason, reply=None):
 # ====================== STATUS PAGE ======================
 HTML_TEMPLATE = """
 <!DOCTYPE html>
-<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Aria</title>
 <style>
-body{font-family:-apple-system,sans-serif;background:#111;color:#ddd;padding:16px}
-.card{background:#1c1c1c;border-radius:10px;padding:14px;margin-bottom:12px}
-.bar{height:6px;background:#333;border-radius:3px;margin:4px 0 10px}
-.fill{height:100%;border-radius:3px}
-pre{white-space:pre-wrap;font-size:13px}
-</style></head><body>
-<h2>{{name}}</h2>
-<div class="card"><strong>Location:</strong> {{location}}<br><strong>Last:</strong> {{last_action}}</div>
+body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; background: #111; color: #ddd; padding: 16px; margin: 0; }
+.card { background: #1c1c1c; border-radius: 12px; padding: 16px; margin-bottom: 14px; }
+.bar { height: 7px; background: #333; border-radius: 4px; margin: 5px 0 12px; }
+.fill { height: 100%; border-radius: 4px; }
+h2 { margin-top: 0; }
+pre { white-space: pre-wrap; font-size: 14px; line-height: 1.4; }
+</style>
+</head>
+<body>
+<h2>{{ name }}</h2>
+
 <div class="card">
-Energy {{"%.2f"|format(energy)}}<div class="bar"><div class="fill" style="width:{{energy*100}}%;background:#4ade80"></div></div>
-Mood {{"%.2f"|format(mood)}}<div class="bar"><div class="fill" style="width:{{mood*100}}%;background:#60a5fa"></div></div>
-Curiosity {{"%.2f"|format(curiosity)}}<div class="bar"><div class="fill" style="width:{{curiosity*100}}%;background:#facc15"></div></div>
+  <strong>Location:</strong> {{ location }}<br>
+  <strong>Last action:</strong> {{ last_action }}
 </div>
-<div class="card"><strong>Beliefs</strong><pre>{{beliefs}}</pre></div>
-<div class="card"><strong>Interests</strong><pre>{{interests}}</pre></div>
-<div class="card"><strong>Recent</strong><pre>{{recent}}</pre></div>
-</body></html>
+
+<div class="card">
+  <div>Energy {{ "%.2f"|format(energy) }}</div>
+  <div class="bar"><div class="fill" style="width:{{ energy*100 }}%; background:#4ade80"></div></div>
+  <div>Mood {{ "%.2f"|format(mood) }}</div>
+  <div class="bar"><div class="fill" style="width:{{ mood*100 }}%; background:#60a5fa"></div></div>
+  <div>Curiosity {{ "%.2f"|format(curiosity) }}</div>
+  <div class="bar"><div class="fill" style="width:{{ curiosity*100 }}%; background:#facc15"></div></div>
+</div>
+
+<div class="card">
+  <strong>Beliefs</strong>
+  {{ beliefs|safe }}
+</div>
+
+<div class="card">
+  <strong>Inner thoughts</strong>
+  <pre>{{ inner }}</pre>
+</div>
+
+<div class="card">
+  <strong>Recent activity</strong>
+  <pre>{{ recent }}</pre>
+</div>
+</body>
+</html>
 """
 
 @app.route("/")
 def status():
     state = load_state()
     return render_template_string(HTML_TEMPLATE,
-        name=state.get("name","Aria"),
-        location=state.get("location","?"),
-        last_action=state.get("last_action",""),
-        energy=state.get("energy",0),
-        mood=state.get("mood",0),
-        curiosity=state.get("curiosity",0),
-        beliefs=get_belief_text(state),
-        interests="\n".join(f"- {i}" for i in state.get("interests",[])),
-        recent="\n".join(state.get("short_memory",[])[-6:]) or "—")
+        name=state.get("name", "Aria"),
+        location=state.get("location", "?"),
+        last_action=state.get("last_action", ""),
+        energy=state.get("energy", 0),
+        mood=state.get("mood", 0),
+        curiosity=state.get("curiosity", 0),
+        beliefs=get_belief_html(state),
+        inner="\n".join(state.get("inner_thoughts", [])[-5:]) or "None yet.",
+        recent="\n".join(state.get("short_memory", [])[-7:]) or "—"
+    )
 
 def run_flask():
     app.run(host="0.0.0.0", port=int(os.getenv("PORT", 8080)), debug=False)
 
 # ====================== MAIN ======================
 def main():
-    print("Agent starting (belief engine)...")
+    print("Agent starting (cleaner beliefs display)...")
     threading.Thread(target=run_flask, daemon=True).start()
     state = load_state()
 
@@ -286,16 +353,15 @@ def main():
         state = update_needs(state)
 
         user_msg, chat_id = check_messages(state)
-        decision = decide(state, user_msg)
-        print("RAW:", decision[:220])
+        decision = decide(state, user_message=user_msg)
+        print("RAW:", decision[:200])
 
         action, reason, reply = parse_response(decision)
         state = apply_action(state, action, reason, reply)
         save_state(state)
 
-        print(f"Action: {action} | Reason: {reason}")
-        print(f"Loc: {state['location']} | E: {state['energy']:.2f} | M: {state['mood']:.2f}")
-        print("Beliefs:", len(state.get("beliefs", [])))
+        print(f"Action: {action}")
+        print(f"Reason: {reason}")
 
         if chat_id and reply and reply.lower() not in ["none", ""]:
             send_message(chat_id, reply)
