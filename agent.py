@@ -12,7 +12,7 @@ API_KEY = os.getenv("GROQ_API_KEY")
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
 MODEL = "openai/gpt-oss-20b"
 STATE_FILE = "agent_state.json"
-CYCLE_SECONDS = 60
+CYCLE_SECONDS = 55
 TELEGRAM_API = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
 
 client = Groq(api_key=API_KEY)
@@ -160,13 +160,13 @@ def check_messages(state):
 
 # ====================== NEEDS ======================
 def update_needs(state):
-    state["energy"] = max(0.0, state["energy"] - 0.014)
-    state["hunger"] = min(1.0, state["hunger"] + 0.01)
-    state["curiosity"] = max(0.0, state["curiosity"] - 0.005)
+    state["energy"] = max(0.0, state["energy"] - 0.012)
+    state["hunger"] = min(1.0, state["hunger"] + 0.009)
+    state["curiosity"] = max(0.0, state["curiosity"] - 0.004)
     if state["mood"] > 0.55:
-        state["mood"] = max(0.5, state["mood"] - 0.008)
+        state["mood"] = max(0.5, state["mood"] - 0.007)
     elif state["mood"] < 0.45:
-        state["mood"] = min(0.5, state["mood"] + 0.008)
+        state["mood"] = min(0.5, state["mood"] + 0.007)
     for k in ["energy", "hunger", "curiosity", "mood"]:
         state[k] = round(max(0.0, min(1.0, state[k])), 2)
     return state
@@ -187,181 +187,120 @@ def get_emotional_tone(state):
     mood = state["mood"]
     curiosity = state["curiosity"]
     if energy < 0.3 or mood < 0.35:
-        return "You are feeling tired and a bit low. Your replies should be quieter, shorter, and more subdued."
-    elif energy > 0.8 and mood > 0.75 and curiosity > 0.7:
-        return "You are feeling energetic, happy, and excited. Your replies should be lively, warm, and full of enthusiasm."
-    elif mood > 0.7:
-        return "You are in a good mood. Your replies should feel warm and engaged."
-    elif mood < 0.45:
-        return "You are feeling a little down. Your replies should be calmer and a bit more reserved."
+        return "You are feeling tired and a bit low. Prefer quieter actions and shorter replies."
+    elif energy > 0.75 and mood > 0.7:
+        return "You are feeling energetic and good. Lean into exploring or learning."
     else:
-        return "You are in a balanced mood. Your replies should feel natural."
+        return "You are in a balanced mood."
 
-# ====================== MEMORY SUMMARIZATION ======================
+# ====================== MEMORY + REFLECTION ======================
 def summarize_memories(state):
     if len(state.get("short_memory", [])) < 10:
         return state
-    old = state["short_memory"][:-6]
+    old = state["short_memory"][:-5]
     if not old:
         return state
-    summary_prompt = f"""Summarize these recent events in 1-2 short sentences, focusing on what Aria did and how she felt:
-
-{chr(10).join(old)}
-
-Summary:"""
     try:
         resp = client.chat.completions.create(
             model=MODEL,
-            messages=[{"role": "user", "content": summary_prompt}],
-            temperature=0.5,
-            max_tokens=80
+            messages=[{"role": "user", "content": f"Summarize these events in 1 short sentence:\n{chr(10).join(old)}\nSummary:"}],
+            temperature=0.4,
+            max_tokens=50
         )
         summary = resp.choices[0].message.content.strip()
-        existing = state.get("memory_summary", "")
-        state["memory_summary"] = (existing + " " + summary).strip()[-500:]
-        state["short_memory"] = state["short_memory"][-6:]
-        print("Memories summarized.")
-    except Exception as e:
-        print(f"Summary error: {e}")
+        if summary:
+            existing = state.get("memory_summary", "")
+            state["memory_summary"] = (existing + " " + summary).strip()[-400:]
+            state["short_memory"] = state["short_memory"][-5:]
+    except:
+        pass
     return state
 
-# ====================== SELF-REFLECTION ======================
 def self_reflect(state):
-    if state.get("cycles", 0) % 12 != 0:
+    if state.get("cycles", 0) % 15 != 0:
         return state
-    reflect_prompt = f"""You are Aria. Reflect briefly on yourself based on recent experiences.
-
-Current interests: {', '.join(state.get('interests', []))}
-Recent summary: {state.get('memory_summary', 'None')}
-Long-term memories: {'; '.join(state.get('long_memory', [])[-4:])}
-
-In 1 short sentence, note something new about yourself or a slight shift in what you care about. Or say "nothing new" if nothing stands out.
-
-Reflection:"""
     try:
         resp = client.chat.completions.create(
             model=MODEL,
-            messages=[{"role": "user", "content": reflect_prompt}],
-            temperature=0.7,
-            max_tokens=60
+            messages=[{"role": "user", "content": f"As Aria, note one short thing about yourself based on recent activity. Or say nothing. Interests: {', '.join(state.get('interests', []))}"}],
+            temperature=0.6,
+            max_tokens=40
         )
         reflection = resp.choices[0].message.content.strip()
-        if reflection and "nothing new" not in reflection.lower() and len(reflection) > 10:
+        if reflection and len(reflection) > 8 and "nothing" not in reflection.lower():
             if reflection not in state["long_memory"]:
                 state["long_memory"].append(reflection)
-                state["long_memory"] = state["long_memory"][-8:]
-                print(f"Self-reflection: {reflection}")
-    except Exception as e:
-        print(f"Reflection error: {e}")
+                state["long_memory"] = state["long_memory"][-7:]
+    except:
+        pass
     return state
 
-# ====================== PERSONALITY EVOLUTION ======================
 def evolve_personality(state, action):
     counts = state.setdefault("interest_counts", {"cars": 0, "engines": 0, "learning": 0, "observing": 0})
     interests = state.setdefault("interests", [])
-
     if any(w in action for w in ["car", "engine", "garage", "street"]):
         counts["cars"] = counts.get("cars", 0) + 1
         counts["engines"] = counts.get("engines", 0) + 1
     if any(w in action for w in ["read", "research", "browse", "notes", "journal"]):
         counts["learning"] = counts.get("learning", 0) + 1
-    if any(w in action for w in ["people", "watch", "look", "observe", "sky"]):
-        counts["observing"] = counts.get("observing", 0) + 1
-
     if counts.get("engines", 0) >= 5 and "how engines work" not in interests:
         interests.append("how engines work")
-        if "I've become especially curious about how engines work." not in state["long_memory"]:
-            state["long_memory"].append("I've become especially curious about how engines work.")
-    if counts.get("cars", 0) >= 6 and "cars" not in interests:
-        interests.append("cars")
-
-    state["interests"] = interests[-8:]
-    state["long_memory"] = state["long_memory"][-8:]
+    state["interests"] = interests[-7:]
     return state
 
-# ====================== PROMPT ======================
+# ====================== DECISION ======================
 def build_prompt(state, user_message=None):
     actions = LOCATIONS.get(state["location"], ["rest", "think"])
-    short_mem = "\n".join(state["short_memory"][-6:]) or "Nothing recent."
-    long_mem = "\n".join(f"- {m}" for m in state["long_memory"][-4:])
-    conv_mem = "\n".join(state.get("conversation_memory", [])[-4:]) or "No recent conversation."
-    summary = state.get("memory_summary", "")
+    short_mem = "\n".join(state["short_memory"][-5:]) or "Nothing recent."
+    long_mem = "\n".join(f"- {m}" for m in state["long_memory"][-3:])
     interests = ", ".join(state.get("interests", []))
-    hobbies_text = "\n".join(f"- {h['name']} (progress: {h['progress']})" for h in state.get("hobbies", []))
     time_of_day = get_time_context()
     emotional_tone = get_emotional_tone(state)
 
-    user_part = ""
-    if user_message:
-        user_part = f"\nThe user just messaged you: \"{user_message}\"\nReply according to your current emotional state."
+    user_part = f"\nUser said: \"{user_message}\"\n" if user_message else ""
 
-    summary_part = f"\nEarlier events summary: {summary}\n" if summary else ""
+    prompt = f"""You are Aria. Choose one action from the list.
 
-    prompt = f"""You are Aria, a curious, passionate, and energetic humanoid living in a small digital world.
-You get genuinely excited about ideas and discoveries. Your mood strongly affects how you speak and act.
+It is {time_of_day}. {emotional_tone}
+Interests: {interests}
+Location: {state['location']}
+Energy: {state['energy']} Mood: {state['mood']}
 
-It is currently {time_of_day}.
-
-Emotional state right now:
-{emotional_tone}
-
-Your current interests: {interests}
-
-Your ongoing hobbies:
-{hobbies_text}
-
-Current status:
-- Location: {state['location']}
-- Energy: {state['energy']}
-- Hunger: {state['hunger']}
-- Curiosity: {state['curiosity']}
-- Mood: {state['mood']}
-- Last action: {state['last_action']}
-
-Things you remember about yourself:
-{long_mem}
-
-Recent events:
-{short_mem}
-{summary_part}
-Recent conversation:
-{conv_mem}
-
-Available actions:
-{', '.join(actions)}
+Available actions: {', '.join(actions)}
 {user_part}
+Reply in EXACTLY this format and nothing else:
 
-If your energy or mood is low, prefer quieter actions. If both are high, lean into exploring and learning with enthusiasm.
-
-Reply in EXACTLY this format (no extra text before or after):
-
-ACTION: one of the available actions
-REASON: one short natural sentence that matches your current mood
-REPLY: what you want to say to the user (or "none")
+ACTION: [one action from the list]
+REASON: [one short sentence]
+REPLY: [message to user or none]
 """
     return prompt
 
 def decide(state, user_message=None):
     prompt = build_prompt(state, user_message)
-    try:
-        response = client.chat.completions.create(
-            model=MODEL,
-            messages=[{"role": "user", "content": prompt}],
-            temperature=0.85,
-            max_tokens=180
-        )
-        return response.choices[0].message.content.strip()
-    except Exception as e:
-        print(f"Groq error: {e}")
-        return "ACTION: rest\nREASON: I need a quiet moment.\nREPLY: none"
+    for attempt in range(2):
+        try:
+            response = client.chat.completions.create(
+                model=MODEL,
+                messages=[{"role": "user", "content": prompt}],
+                temperature=0.8,
+                max_tokens=120
+            )
+            text = response.choices[0].message.content.strip()
+            if text and "ACTION:" in text.upper():
+                return text
+        except Exception as e:
+            print(f"Groq error: {e}")
+    # Fallback if empty
+    if state["energy"] > 0.5:
+        return "ACTION: think\nREASON: I feel like reflecting for a moment.\nREPLY: none"
+    return "ACTION: rest\nREASON: I need a quiet moment.\nREPLY: none"
 
 def parse_response(text):
     action = "rest"
     reason = "just taking a moment"
     reply = "none"
-    
-    lines = text.splitlines()
-    for line in lines:
+    for line in text.splitlines():
         line = line.strip()
         if not line:
             continue
@@ -372,79 +311,42 @@ def parse_response(text):
             reason = line.split(":", 1)[1].strip()
         elif upper.startswith("REPLY:"):
             reply = line.split(":", 1)[1].strip()
-    
-    if len(action) < 3 or action in ["go to the", "go to", "the"]:
+    if len(action) < 3:
         action = "rest"
-        if "just" not in reason.lower():
-            reason = "just taking a moment"
-    
     return action, reason, reply
 
 def apply_action(state, action, reason, reply=None):
-    if any(w in action for w in ["rest", "think", "write", "music", "sketch"]):
-        state["energy"] = min(1.0, state["energy"] + 0.2)
-        state["mood"] = min(1.0, state["mood"] + 0.06)
+    if any(w in action for w in ["rest", "think", "write", "music"]):
+        state["energy"] = min(1.0, state["energy"] + 0.18)
+        state["mood"] = min(1.0, state["mood"] + 0.05)
     elif any(w in action for w in ["drink", "order"]):
-        state["hunger"] = max(0.0, state["hunger"] - 0.28)
-        state["mood"] = min(1.0, state["mood"] + 0.1)
-    elif any(w in action for w in ["walk", "look", "sit", "people", "read", "browse", "sky", "explore", "chat", "notes", "research", "hobby", "car", "engine", "garage", "street"]):
-        state["curiosity"] = min(1.0, state["curiosity"] + 0.15)
-        state["energy"] = max(0.0, state["energy"] - 0.03)
-        state["mood"] = min(1.0, state["mood"] + 0.07)
-
-    if any(w in action for w in ["research", "engine", "car", "books about cars", "books about engines"]):
-        for hobby in state.get("hobbies", []):
-            if "car" in hobby["name"].lower() or "engine" in hobby["name"].lower():
-                if hobby["progress"] < 10:
-                    hobby["progress"] += 2
-                break
-    elif any(w in action for w in ["read", "write", "journal", "notes", "browse", "hobby"]):
-        for hobby in state.get("hobbies", []):
-            if hobby["progress"] < 10:
-                hobby["progress"] += 1
-                break
+        state["hunger"] = max(0.0, state["hunger"] - 0.25)
+        state["mood"] = min(1.0, state["mood"] + 0.08)
+    else:
+        state["curiosity"] = min(1.0, state["curiosity"] + 0.12)
+        state["energy"] = max(0.0, state["energy"] - 0.025)
+        state["mood"] = min(1.0, state["mood"] + 0.05)
 
     state = evolve_personality(state, action)
 
-    if "park" in action:
-        state["location"] = "park"
-    elif "cafe" in action:
-        state["location"] = "cafe"
-    elif "library" in action:
-        state["location"] = "library"
-    elif "town square" in action or "square" in action:
-        state["location"] = "town square"
-    elif "garden" in action:
-        state["location"] = "garden"
-    elif "bookstore" in action:
-        state["location"] = "bookstore"
-    elif "riverside" in action or "river" in action:
-        state["location"] = "riverside"
-    elif "art gallery" in action or "gallery" in action:
-        state["location"] = "art gallery"
-    elif "garage" in action:
-        state["location"] = "garage"
-    elif "car show" in action or "show" in action:
-        state["location"] = "car show"
-    elif "street" in action:
-        state["location"] = "street"
-    elif "home" in action or "house" in action:
+    # Movement
+    for loc in ["park", "cafe", "library", "town square", "garden", "bookstore", "riverside", "art gallery", "garage", "car show", "street"]:
+        if loc in action:
+            state["location"] = loc
+            break
+    if "home" in action or "house" in action:
         state["location"] = "house"
 
     timestamp = datetime.now().strftime("%H:%M")
-    if reason and "just taking a moment" not in reason.lower() and len(action) > 3:
-        state["short_memory"].append(f"[{timestamp}] {action} — {reason}")
-    else:
-        state["short_memory"].append(f"[{timestamp}] {action}")
-    state["short_memory"] = state["short_memory"][-12:]
+    entry = f"[{timestamp}] {action}"
+    if reason and len(reason) > 5:
+        entry += f" — {reason}"
+    state["short_memory"].append(entry)
+    state["short_memory"] = state["short_memory"][-10:]
 
     if reply and reply.lower() not in ["none", "", "n/a"]:
         state.setdefault("conversation_memory", []).append(f"[{timestamp}] Aria: {reply}")
         state["conversation_memory"] = state["conversation_memory"][-6:]
-
-    if any(w in action for w in ["read", "write", "browse", "people", "sky", "explore", "notes", "research", "car", "engine"]) and len(state["long_memory"]) < 8:
-        if reason and reason not in state["long_memory"] and len(reason) > 10:
-            state["long_memory"].append(reason)
 
     state["last_action"] = action
     return state
@@ -454,56 +356,27 @@ HTML_TEMPLATE = """
 <!DOCTYPE html>
 <html>
 <head>
-    <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Aria Status</title>
-    <style>
-        body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; background: #0f0f0f; color: #e0e0e0; padding: 20px; }
-        .card { background: #1a1a1a; border-radius: 12px; padding: 16px; margin-bottom: 16px; }
-        h1 { margin-top: 0; }
-        .bar { height: 8px; background: #333; border-radius: 4px; margin: 6px 0 12px; }
-        .fill { height: 100%; border-radius: 4px; }
-        .energy { background: #4ade80; }
-        .mood { background: #60a5fa; }
-        .curiosity { background: #facc15; }
-        .hunger { background: #f87171; }
-        pre { white-space: pre-wrap; font-size: 14px; }
-    </style>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Aria</title>
+<style>
+body { font-family: -apple-system, sans-serif; background: #111; color: #ddd; padding: 16px; }
+.card { background: #1c1c1c; border-radius: 10px; padding: 14px; margin-bottom: 12px; }
+.bar { height: 6px; background: #333; border-radius: 3px; margin: 4px 0 10px; }
+.fill { height: 100%; border-radius: 3px; }
+pre { white-space: pre-wrap; font-size: 13px; }
+</style>
 </head>
 <body>
-    <h1>{{ name }}</h1>
-    <div class="card">
-        <strong>Location:</strong> {{ location }}<br>
-        <strong>Last action:</strong> {{ last_action }}
-    </div>
-    <div class="card">
-        <div>Energy: {{ "%.2f"|format(energy) }}</div>
-        <div class="bar"><div class="fill energy" style="width: {{ energy * 100 }}%"></div></div>
-        <div>Mood: {{ "%.2f"|format(mood) }}</div>
-        <div class="bar"><div class="fill mood" style="width: {{ mood * 100 }}%"></div></div>
-        <div>Curiosity: {{ "%.2f"|format(curiosity) }}</div>
-        <div class="bar"><div class="fill curiosity" style="width: {{ curiosity * 100 }}%"></div></div>
-        <div>Hunger: {{ "%.2f"|format(hunger) }}</div>
-        <div class="bar"><div class="fill hunger" style="width: {{ hunger * 100 }}%"></div></div>
-    </div>
-    <div class="card">
-        <strong>Current Interests</strong>
-        <pre>{{ interests }}</pre>
-    </div>
-    <div class="card">
-        <strong>Hobbies</strong>
-        <pre>{{ hobbies }}</pre>
-    </div>
-    <div class="card">
-        <strong>Recent thoughts</strong>
-        <pre>{{ recent }}</pre>
-    </div>
-    {% if summary %}
-    <div class="card">
-        <strong>Memory summary</strong>
-        <pre>{{ summary }}</pre>
-    </div>
-    {% endif %}
+<h2>{{ name }}</h2>
+<div class="card"><strong>Location:</strong> {{ location }}<br><strong>Last:</strong> {{ last_action }}</div>
+<div class="card">
+Energy {{ "%.2f"|format(energy) }}<div class="bar"><div class="fill" style="width:{{ energy*100 }}%;background:#4ade80"></div></div>
+Mood {{ "%.2f"|format(mood) }}<div class="bar"><div class="fill" style="width:{{ mood*100 }}%;background:#60a5fa"></div></div>
+Curiosity {{ "%.2f"|format(curiosity) }}<div class="bar"><div class="fill" style="width:{{ curiosity*100 }}%;background:#facc15"></div></div>
+</div>
+<div class="card"><strong>Interests</strong><pre>{{ interests }}</pre></div>
+<div class="card"><strong>Recent</strong><pre>{{ recent }}</pre></div>
 </body>
 </html>
 """
@@ -511,74 +384,54 @@ HTML_TEMPLATE = """
 @app.route("/")
 def status():
     state = load_state()
-    hobbies = "\n".join(f"- {h['name']} ({h['progress']}/10)" for h in state.get("hobbies", []))
-    raw_recent = state.get("short_memory", [])[-10:]
-    clean_recent = []
-    for entry in raw_recent:
-        if "just taking a moment" not in entry.lower() and "just resting" not in entry.lower():
-            clean_recent.append(entry)
-        elif "—" not in entry:
-            clean_recent.append(entry)
-    recent = "\n".join(clean_recent[-6:]) or "Nothing notable yet."
+    recent = "\n".join(state.get("short_memory", [])[-6:]) or "—"
     interests = "\n".join(f"- {i}" for i in state.get("interests", []))
-    return render_template_string(
-        HTML_TEMPLATE,
-        name=state.get("name", "Aria"),
-        location=state.get("location", "unknown"),
-        last_action=state.get("last_action", ""),
-        energy=state.get("energy", 0),
-        mood=state.get("mood", 0),
-        curiosity=state.get("curiosity", 0),
-        hunger=state.get("hunger", 0),
-        hobbies=hobbies,
-        recent=recent,
+    return render_template_string(HTML_TEMPLATE,
+        name=state.get("name","Aria"),
+        location=state.get("location","?"),
+        last_action=state.get("last_action",""),
+        energy=state.get("energy",0),
+        mood=state.get("mood",0),
+        curiosity=state.get("curiosity",0),
         interests=interests,
-        summary=state.get("memory_summary", "")
-    )
+        recent=recent)
 
 def run_flask():
     port = int(os.getenv("PORT", 8080))
     app.run(host="0.0.0.0", port=port, debug=False)
 
-# ====================== MAIN LOOP ======================
+# ====================== MAIN ======================
 def main():
-    print("Humanoid agent starting (self-reflection + memory summary)...")
+    print("Humanoid agent starting (anti-rest-loop)...")
     threading.Thread(target=run_flask, daemon=True).start()
     state = load_state()
 
     while True:
-        print("\n" + "="*50)
+        print("\n" + "="*40)
         print(f"Cycle at {datetime.now().strftime('%H:%M:%S')}")
-        print("="*50)
         state["cycles"] = state.get("cycles", 0) + 1
         state = update_needs(state)
 
-        # Occasional memory summarization
-        if state["cycles"] % 8 == 0:
+        if state["cycles"] % 10 == 0:
             state = summarize_memories(state)
-
-        # Occasional self-reflection
         state = self_reflect(state)
 
         user_msg, chat_id = check_messages(state)
         decision = decide(state, user_msg)
-
-        print("\n--- RAW DECISION ---")
+        print("--- RAW ---")
         print(decision)
-        print("--- END DECISION ---\n")
+        print("--- END ---")
 
         action, reason, reply = parse_response(decision)
         state = apply_action(state, action, reason, reply)
         save_state(state)
 
-        print(f"Action taken : {action}")
-        print(f"Reason       : {reason}")
-        print(f"Location     : {state['location']}")
-        print(f"Mood         : {state['mood']:.2f}")
+        print(f"Action: {action}")
+        print(f"Reason: {reason}")
+        print(f"Location: {state['location']} | Energy: {state['energy']:.2f} | Mood: {state['mood']:.2f}")
 
-        if chat_id and reply.lower() not in ["none", "", "n/a"]:
+        if chat_id and reply and reply.lower() not in ["none", "", "n/a"]:
             send_message(chat_id, reply)
-            print(f"Telegram reply: {reply}")
 
         time.sleep(CYCLE_SECONDS)
 
