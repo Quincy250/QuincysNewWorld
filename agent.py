@@ -124,17 +124,18 @@ def save_state(state):
 def search_internet(query):
     try:
         with DDGS() as ddgs:
-            results = list(ddgs.text(query, max_results=3))
+            results = list(ddgs.text(query, max_results=2, timeout=8))
             if not results:
                 return "No results found."
             summary = ""
             for i, r in enumerate(results, 1):
-                summary += f"{i}. {r.get('title', '')}\n{r.get('body', '')[:200]}...\n\n"
+                title = r.get("title", "")[:80]
+                body = r.get("body", "")[:180]
+                summary += f"{i}. {title}\n{body}...\n\n"
             return summary.strip()
     except Exception as e:
         print(f"Search error: {e}")
-        return "Search failed."
-
+        return "Search timed out or failed. I'll try again later."
 # ====================== TELEGRAM ======================
 def get_updates():
     global last_update_id
