@@ -10,7 +10,7 @@ from flask import Flask, render_template_string
 
 API_KEY = os.getenv("GROQ_API_KEY")
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
-MODEL = "openai/gpt-oss-20b"
+MODEL = "openai/gpt-oss-120b"
 STATE_FILE = "agent_state.json"
 CYCLE_SECONDS = 55
 TELEGRAM_API = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
