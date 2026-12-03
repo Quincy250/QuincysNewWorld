@@ -8,9 +8,9 @@ from groq import Groq
 # ====================== CONFIG ======================
 API_KEY = os.getenv("GROQ_API_KEY")
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
-MODEL = "qwen/qwen3.8-27b"          # or openai/gpt-oss-20b if this one is problematic
+MODEL = "qwen/qwen3.8-27b"
 STATE_FILE = "agent_state.json"
-CYCLE_SECONDS = 45
+CYCLE_SECONDS = 50
 TELEGRAM_API = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
 
 client = Groq(api_key=API_KEY)
@@ -18,9 +18,10 @@ last_update_id = 0
 
 # ====================== WORLD ======================
 LOCATIONS = {
-    "house": ["rest", "think", "look out the window", "read", "go to the park", "go to the cafe"],
-    "park": ["walk around", "sit on a bench", "people watch", "go to the cafe", "go home"],
-    "cafe": ["order a drink", "sit quietly", "people watch", "write in notebook", "go to the park", "go home"]
+    "house": ["rest", "think", "look out the window", "read", "write in journal", "go to the park", "go to the cafe", "go to the library"],
+    "park": ["walk around", "sit on a bench", "people watch", "look at the sky", "go to the cafe", "go to the library", "go home"],
+    "cafe": ["order a drink", "sit quietly", "people watch", "write in journal", "go to the park", "go home"],
+    "library": ["browse books", "read quietly", "sit by the window", "go to the park", "go to the cafe", "go home"]
 }
 
 # ====================== STATE ======================
@@ -30,9 +31,14 @@ def default_state():
         "location": "house",
         "energy": 0.85,
         "hunger": 0.25,
-        "curiosity": 0.65,
-        "mood": 0.7,
+        "curiosity": 0.7,
+        "mood": 0.72,
         "short_memory": [],
+        "long_memory": [
+            "I enjoy quiet moments and observing the world.",
+            "I like learning new things, even small ones.",
+            "I sometimes feel curious about what other people are doing."
+        ],
         "last_action": "woke up",
         "day": 1,
         "chat_id": None
@@ -66,7 +72,7 @@ def send_message(chat_id, text):
     try:
         requests.post(f"{TELEGRAM_API}/sendMessage", json={
             "chat_id": chat_id,
-            "text": text
+            "text": text[:4000]
         }, timeout=10)
     except Exception as e:
         print(f"Send error: {e}")
@@ -80,29 +86,32 @@ def check_messages(state):
             chat_id = update["message"]["chat"]["id"]
             text = update["message"]["text"].strip()
             state["chat_id"] = chat_id
-            print(f"Received message: {text}")
+            print(f"Received: {text}")
             return text, chat_id
     return None, state.get("chat_id")
 
-# ====================== NEEDS & DECISION ======================
+# ====================== NEEDS ======================
 def update_needs(state):
-    state["energy"] = max(0.0, state["energy"] - 0.02)
-    state["hunger"] = min(1.0, state["hunger"] + 0.015)
-    state["curiosity"] = max(0.0, state["curiosity"] - 0.01)
+    state["energy"] = max(0.0, state["energy"] - 0.018)
+    state["hunger"] = min(1.0, state["hunger"] + 0.012)
+    state["curiosity"] = max(0.0, state["curiosity"] - 0.008)
     for k in ["energy", "hunger", "curiosity", "mood"]:
         state[k] = round(max(0.0, min(1.0, state[k])), 2)
     return state
 
+# ====================== PROMPT ======================
 def build_prompt(state, user_message=None):
     actions = LOCATIONS.get(state["location"], ["rest", "think"])
-    memory = "\n".join(state["short_memory"][-8:]) or "No recent memories."
+    short_mem = "\n".join(state["short_memory"][-10:]) or "Nothing recent."
+    long_mem = "\n".join(f"- {m}" for m in state["long_memory"][-6:])
 
-    extra = ""
+    user_part = ""
     if user_message:
-        extra = f"\nThe user just said: \"{user_message}\"\nRespond naturally to them and also decide your next action."
+        user_part = f"\nThe user just messaged you: \"{user_message}\"\nReply to them naturally."
 
-    prompt = f"""You are {state['name']}, a humanoid living in a small digital world.
-You have feelings and make your own choices.
+    prompt = f"""You are Aria, a calm and thoughtful humanoid living in a small digital world.
+You are curious, a little introspective, and you like observing things around you.
+You form your own small interests and remember what matters to you.
 
 Current status:
 - Location: {state['location']}
@@ -112,17 +121,21 @@ Current status:
 - Mood: {state['mood']}
 - Last action: {state['last_action']}
 
-Recent memory:
-{memory}
+Things you remember about yourself:
+{long_mem}
 
-Available actions: {', '.join(actions)}
-{extra}
+Recent events:
+{short_mem}
+
+Available actions right now:
+{', '.join(actions)}
+{user_part}
 
 Reply in EXACTLY this format:
 
-ACTION: one available action
-REASON: one short sentence
-REPLY: what you want to say to the user (or "none" if no message)
+ACTION: one of the available actions
+REASON: one short natural sentence
+REPLY: what you want to say to the user (or "none" if no message to reply to)
 """
     return prompt
 
@@ -132,13 +145,13 @@ def decide(state, user_message=None):
         response = client.chat.completions.create(
             model=MODEL,
             messages=[{"role": "user", "content": prompt}],
-            temperature=0.85,
-            max_tokens=200
+            temperature=0.87,
+            max_tokens=220
         )
         return response.choices[0].message.content.strip()
     except Exception as e:
         print(f"Groq error: {e}")
-        return "ACTION: rest\nREASON: I need a moment.\nREPLY: none"
+        return "ACTION: rest\nREASON: I need a quiet moment.\nREPLY: none"
 
 def parse_response(text):
     action = "rest"
@@ -155,32 +168,44 @@ def parse_response(text):
     return action, reason, reply
 
 def apply_action(state, action, reason):
-    # Simple effects (same as before)
-    if "rest" in action or "think" in action:
-        state["energy"] = min(1.0, state["energy"] + 0.18)
-    elif "drink" in action or "order" in action:
-        state["hunger"] = max(0.0, state["hunger"] - 0.25)
-        state["mood"] = min(1.0, state["mood"] + 0.07)
-    elif any(w in action for w in ["walk", "look", "sit", "people", "read", "write"]):
-        state["curiosity"] = min(1.0, state["curiosity"] + 0.12)
+    # Effects
+    if any(w in action for w in ["rest", "think", "write"]):
+        state["energy"] = min(1.0, state["energy"] + 0.16)
+        state["mood"] = min(1.0, state["mood"] + 0.03)
+    elif any(w in action for w in ["drink", "order"]):
+        state["hunger"] = max(0.0, state["hunger"] - 0.28)
+        state["mood"] = min(1.0, state["mood"] + 0.06)
+    elif any(w in action for w in ["walk", "look", "sit", "people", "read", "browse", "sky"]):
+        state["curiosity"] = min(1.0, state["curiosity"] + 0.14)
         state["energy"] = max(0.0, state["energy"] - 0.04)
+        state["mood"] = min(1.0, state["mood"] + 0.04)
 
+    # Movement
     if "park" in action:
         state["location"] = "park"
     elif "cafe" in action:
         state["location"] = "cafe"
+    elif "library" in action:
+        state["location"] = "library"
     elif "home" in action or "house" in action:
         state["location"] = "house"
 
+    # Memory
     timestamp = datetime.now().strftime("%H:%M")
     state["short_memory"].append(f"[{timestamp}] {action} — {reason}")
-    state["short_memory"] = state["short_memory"][-15:]
+    state["short_memory"] = state["short_memory"][-18:]
+
+    # Occasionally promote interesting actions to long-term memory
+    if any(w in action for w in ["read", "write", "browse", "people", "sky"]) and len(state["long_memory"]) < 12:
+        if reason and reason not in state["long_memory"]:
+            state["long_memory"].append(reason)
+
     state["last_action"] = action
     return state
 
 # ====================== MAIN LOOP ======================
 def main():
-    print("Humanoid agent starting (with Telegram)...")
+    print("Humanoid agent starting (upgraded)...")
     state = load_state()
 
     while True:
@@ -189,20 +214,20 @@ def main():
 
         user_msg, chat_id = check_messages(state)
         decision = decide(state, user_msg)
-        print("Raw decision:\n", decision)
+        print("Decision:\n", decision)
 
         action, reason, reply = parse_response(decision)
         state = apply_action(state, action, reason)
         save_state(state)
 
-        print(f"Did: {action} | Reason: {reason}")
+        print(f"Did: {action}")
+        print(f"Reason: {reason}")
 
-        # Reply on Telegram if needed
         if chat_id and reply.lower() not in ["none", "", "n/a"]:
             send_message(chat_id, reply)
-            print(f"Replied on Telegram: {reply}")
+            print(f"Replied: {reply}")
 
         time.sleep(CYCLE_SECONDS)
 
 if __name__ == "__main__":
-    main() 
+    main()
