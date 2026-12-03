@@ -136,7 +136,7 @@ def apply_action(state, decision_text):
     elif "go to cafe" in action:
         state["location"] = "cafe"
     elif "go home" in action or "go to nest" in action:
-        state["location"] = "nest"
+        state["location"] = "house"
     elif "shop" in action:
         state["location"] = "shop"
     
