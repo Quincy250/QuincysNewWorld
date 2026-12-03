@@ -1,34 +1,32 @@
 import os
 import time
 import json
-import random
 from datetime import datetime
 from groq import Groq
 
-# === CONFIG ===
-API_KEY = os.getenv("GROQ_API_KEY")  # We will set this later on the server
-MODEL = "openai/gpt-oss-20b"
-STATE_FILE = "pino_state.json"
-CYCLE_SECONDS = 90                  # How often it thinks (90 seconds)
+# ====================== CONFIG ======================
+API_KEY = os.getenv("GROQ_API_KEY")
+MODEL = "openai/gpt-oss-20b"          # Reliable model on Groq
+STATE_FILE = "agent_state.json"
+CYCLE_SECONDS = 75                    # How often it thinks (in seconds)
 
 client = Groq(api_key=API_KEY)
 
-# === SIMPLE WORLD ===
+# ====================== WORLD ======================
 LOCATIONS = {
-    "house": ["rest", "think", "draw", "look around"],
-    "park": ["walk around", "look at cars", "sit on bench", "go to cafe", "go home"],
-    "cafe": ["drink something", "people watch", "draw", "go to park", "go home"],
-    "shop": ["look at items", "buy snack", "go home"]
+    "house": ["rest", "think", "look out the window", "read", "go to the park", "go to the cafe"],
+    "park": ["walk around", "sit on a bench", "people watch", "go to the cafe", "go home"],
+    "cafe": ["order a drink", "sit quietly", "people watch", "write in notebook", "go to the park", "go home"]
 }
 
-# === DEFAULT STATE ===
+# ====================== STATE ======================
 def default_state():
     return {
-        "name": "Quincy",
+        "name": "Aria",
         "location": "house",
-        "energy": 0.8,
-        "hunger": 0.3,
-        "curiosity": 0.6,
+        "energy": 0.85,
+        "hunger": 0.25,
+        "curiosity": 0.65,
         "mood": 0.7,
         "short_memory": [],
         "last_action": "woke up",
@@ -37,39 +35,38 @@ def default_state():
 
 def load_state():
     if os.path.exists(STATE_FILE):
-        with open(STATE_FILE, "r") as f:
-            return json.load(f)
+        try:
+            with open(STATE_FILE, "r") as f:
+                return json.load(f)
+        except:
+            pass
     return default_state()
 
 def save_state(state):
     with open(STATE_FILE, "w") as f:
         json.dump(state, f, indent=2)
 
-# === NEEDS UPDATE ===
+# ====================== NEEDS ======================
 def update_needs(state):
-    # Natural decay
-    state["energy"] = max(0.0, state["energy"] - 0.03)
-    state["hunger"] = min(1.0, state["hunger"] + 0.02)
-    state["curiosity"] = max(0.0, state["curiosity"] - 0.015)
-    
-    # Clamp values
+    state["energy"] = max(0.0, state["energy"] - 0.025)
+    state["hunger"] = min(1.0, state["hunger"] + 0.018)
+    state["curiosity"] = max(0.0, state["curiosity"] - 0.012)
+
     for key in ["energy", "hunger", "curiosity", "mood"]:
         state[key] = round(max(0.0, min(1.0, state[key])), 2)
     return state
 
-# === BUILD PROMPT ===
+# ====================== PROMPT ======================
 def build_prompt(state):
-    actions = LOCATIONS.get(state["location"], ["rest"])
-    
-    memory_text = "\n".join(state["short_memory"][-6:]) if state["short_memory"] else "Nothing recent."
-    
-    prompt = f"""You are {state['name']}, a humanoid AI living in a small digital world.
-You are thoughtful, slightly curious, and developing your own personality over time.
-You have your own feelings and decide what to do based on them.
+    actions = LOCATIONS.get(state["location"], ["rest", "think"])
+    memory_text = "\n".join(state["short_memory"][-8:]) if state["short_memory"] else "No recent memories."
+
+    prompt = f"""You are {state['name']}, a humanoid living in a small digital world.
+You are developing your own personality. You feel things and make your own choices.
 
 Current status:
 - Location: {state['location']}
-- Energy: {state['energy']} (0 = exhausted, 1 = full)
+- Energy: {state['energy']} (0 = exhausted, 1 = full of energy)
 - Hunger: {state['hunger']} (0 = full, 1 = very hungry)
 - Curiosity: {state['curiosity']}
 - Mood: {state['mood']}
@@ -78,96 +75,98 @@ Current status:
 Recent memory:
 {memory_text}
 
-Available actions right now: {', '.join(actions)}
+Available actions right now:
+{', '.join(actions)}
 
-Choose ONE action from the list above.
-Reply in this exact format:
+Choose exactly ONE action from the list above.
+You must reply in this exact format and nothing else:
 
-ACTION: the action you choose
-REASON: one short sentence in your own voice explaining why
+ACTION: the action
+REASON: one short sentence in your own natural voice
 """
     return prompt
 
-# === CALL GROQ ===
+# ====================== DECIDE ======================
 def decide(state):
     prompt = build_prompt(state)
-    
+
     try:
         response = client.chat.completions.create(
             model=MODEL,
             messages=[{"role": "user", "content": prompt}],
-            temperature=0.8,
-            max_tokens=150
+            temperature=0.85,
+            max_tokens=120
         )
-        text = response.choices[0].message.content.strip()
-        return text
+        return response.choices[0].message.content.strip()
     except Exception as e:
-        return f"ACTION: rest\nREASON: something went wrong ({e})"
+        print(f"API Error: {e}")
+        return "ACTION: rest\nREASON: I need a moment to myself."
 
-# === APPLY ACTION ===
+# ====================== APPLY ACTION ======================
 def apply_action(state, decision_text):
-    lines = decision_text.split("\n")
     action = "rest"
-    reason = "just resting"
-    
-    for line in lines:
+    reason = "just taking a moment"
+
+    # Simple parsing
+    for line in decision_text.splitlines():
+        line = line.strip()
         if line.upper().startswith("ACTION:"):
             action = line.split(":", 1)[1].strip().lower()
-        if line.upper().startswith("REASON:"):
+        elif line.upper().startswith("REASON:"):
             reason = line.split(":", 1)[1].strip()
-    
-    # Simple effects
-    if "rest" in action:
-        state["energy"] = min(1.0, state["energy"] + 0.25)
-        state["mood"] = min(1.0, state["mood"] + 0.05)
-    elif "drink" in action or "snack" in action or "buy" in action:
-        state["hunger"] = max(0.0, state["hunger"] - 0.35)
-        state["mood"] = min(1.0, state["mood"] + 0.1)
-    elif "draw" in action or "think" in action or "look" in action:
-        state["curiosity"] = min(1.0, state["curiosity"] + 0.2)
+
+    # Effects
+    if "rest" in action or "think" in action:
+        state["energy"] = min(1.0, state["energy"] + 0.22)
+        state["mood"] = min(1.0, state["mood"] + 0.04)
+    elif "drink" in action or "order" in action:
+        state["hunger"] = max(0.0, state["hunger"] - 0.3)
         state["mood"] = min(1.0, state["mood"] + 0.08)
-    elif "walk" in action or "go to" in action:
-        state["energy"] = max(0.0, state["energy"] - 0.08)
-        state["curiosity"] = min(1.0, state["curiosity"] + 0.1)
-    
-    # Move location if needed
-    if "go to park" in action:
+    elif "walk" in action or "look" in action or "people" in action or "sit" in action:
+        state["curiosity"] = min(1.0, state["curiosity"] + 0.18)
+        state["energy"] = max(0.0, state["energy"] - 0.06)
+        state["mood"] = min(1.0, state["mood"] + 0.05)
+    elif "read" in action or "write" in action:
+        state["curiosity"] = min(1.0, state["curiosity"] + 0.15)
+        state["mood"] = min(1.0, state["mood"] + 0.06)
+
+    # Movement
+    if "park" in action:
         state["location"] = "park"
-    elif "go to cafe" in action:
+    elif "cafe" in action:
         state["location"] = "cafe"
-    elif "go home" in action or "go to nest" in action:
+    elif "home" in action or "house" in action:
         state["location"] = "house"
-    elif "shop" in action:
-        state["location"] = "shop"
-    
-    # Save memory
+
+    # Memory
     timestamp = datetime.now().strftime("%H:%M")
-    memory_entry = f"[{timestamp}] {action} — {reason}"
-    state["short_memory"].append(memory_entry)
-    state["short_memory"] = state["short_memory"][-12:]  # keep last 12
+    entry = f"[{timestamp}] {action} — {reason}"
+    state["short_memory"].append(entry)
+    state["short_memory"] = state["short_memory"][-15:]
     state["last_action"] = action
-    
+
     return state, action, reason
 
-# === MAIN LOOP ===
+# ====================== MAIN LOOP ======================
 def main():
-    print("Agent starting...")
+    print("Humanoid agent starting...")
     state = load_state()
-    
+
     while True:
         print(f"\n--- Cycle at {datetime.now().strftime('%H:%M:%S')} ---")
         state = update_needs(state)
-        
+
         decision = decide(state)
-        print("Decision:\n", decision)
-        
+        print("Decision:")
+        print(decision)
+
         state, action, reason = apply_action(state, decision)
         save_state(state)
-        
+
         print(f"Did: {action}")
         print(f"Reason: {reason}")
         print(f"Location: {state['location']} | Energy: {state['energy']} | Mood: {state['mood']}")
-        
+
         time.sleep(CYCLE_SECONDS)
 
 if __name__ == "__main__":
