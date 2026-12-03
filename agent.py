@@ -13,7 +13,7 @@ API_KEY = os.getenv("GROQ_API_KEY")
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
 MODEL = "openai/gpt-oss-20b"
 STATE_FILE = "agent_state.json"
-CYCLE_SECONDS = 48
+CYCLE_SECONDS = 55
 TELEGRAM_API = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
 
 client = Groq(api_key=API_KEY)
@@ -36,6 +36,15 @@ LOCATIONS = {
     "riverside": ["walk along the path", "sit by the water", "watch the water", "go home"]
 }
 
+FALLBACK_REASONS = [
+    "The quiet here is pulling at me.",
+    "I want to see what this place feels like right now.",
+    "Something small just caught my eye.",
+    "I feel like sitting with this for a minute.",
+    "This seems worth paying attention to.",
+    "I keep coming back to this spot."
+]
+
 # ====================== STATE ======================
 def default_state():
     return {
@@ -47,7 +56,7 @@ def default_state():
         "mood": 0.75,
         "short_memory": [],
         "inner_thoughts": [],
-        "creations": [],          # things she makes
+        "creations": [],
         "open_questions": [],
         "long_memory": ["I get excited when I discover something new."],
         "conversation_memory": [],
@@ -105,13 +114,9 @@ def check_messages(state):
 
 # ====================== NEEDS ======================
 def update_needs(state):
-    state["energy"] = max(0.0, round(state["energy"] - 0.009, 2))
-    state["hunger"] = min(1.0, round(state["hunger"] + 0.007, 2))
+    state["energy"] = max(0.0, round(state["energy"] - 0.008, 2))
+    state["hunger"] = min(1.0, round(state["hunger"] + 0.006, 2))
     state["curiosity"] = max(0.0, round(state["curiosity"] - 0.002, 2))
-    if state["mood"] > 0.6:
-        state["mood"] = max(0.5, state["mood"] - 0.006)
-    elif state["mood"] < 0.4:
-        state["mood"] = min(0.5, state["mood"] + 0.006)
     return state
 
 def get_time_context():
@@ -121,21 +126,42 @@ def get_time_context():
     if 18 <= h < 22: return "evening"
     return "night"
 
-# ====================== QUESTIONS & BELIEFS ======================
+# ====================== HELPERS ======================
 def is_generic(text):
-    generics = ["felt like", "just reflecting", "quiet moment", "something different", "caught my attention", "small things", "this moment", "right thing"]
-    return any(g in text.lower() for g in generics) or len(text) < 16
+    if not text or len(text) < 18:
+        return True
+    generics = [
+        "felt like", "just reflecting", "quiet moment", "something different",
+        "caught my attention", "small things", "this moment", "right thing",
+        "haven't put into words", "feels like the right"
+    ]
+    t = text.lower()
+    return any(g in t for g in generics)
 
-def maybe_start_or_update_question(state, text):
+def safe_call(prompt, max_tokens=60, temp=0.85):
+    try:
+        resp = client.chat.completions.create(
+            model=MODEL,
+            messages=[{"role": "user", "content": prompt}],
+            temperature=temp,
+            max_tokens=max_tokens
+        )
+        return resp.choices[0].message.content.strip()
+    except Exception as e:
+        print("API error:", e)
+        return None
+
+# ====================== QUESTIONS & BELIEFS ======================
+def maybe_update_question(state, text):
     if is_generic(text):
         return state
     questions = state.setdefault("open_questions", [])
     for q in questions:
-        if text.lower()[:30] in q["text"].lower() or q["text"].lower()[:30] in text.lower():
-            q["strength"] = min(10, q.get("strength", 1) + 1)
+        if text.lower()[:28] in q["text"].lower() or q["text"].lower()[:28] in text.lower():
+            q["strength"] = min(8, q.get("strength", 1) + 1)
             return state
-    if random.random() < 0.2 and len(questions) < 4:
-        questions.append({"text": text[:120], "strength": 1})
+    if random.random() < 0.18 and len(questions) < 4:
+        questions.append({"text": text[:110], "strength": 1})
     return state
 
 def update_beliefs(state, reason):
@@ -143,13 +169,13 @@ def update_beliefs(state, reason):
         return state
     beliefs = state.setdefault("beliefs", [])
     for b in beliefs:
-        if reason.lower()[:35] in b["text"].lower() or b["text"].lower()[:35] in reason.lower():
+        if reason.lower()[:32] in b["text"].lower() or b["text"].lower()[:32] in reason.lower():
             b["count"] = b.get("count", 0) + 1
             if b["count"] >= 5 and b["level"] < 4:
                 b["level"] += 1
             return state
-    if random.random() < 0.22 and len(beliefs) < 5:
-        beliefs.append({"text": reason[:140], "level": 1, "count": 1})
+    if random.random() < 0.2 and len(beliefs) < 5:
+        beliefs.append({"text": reason[:130], "level": 1, "count": 1})
     return state
 
 def get_belief_html(state):
@@ -159,7 +185,7 @@ def get_belief_html(state):
     levels = {1: "Stirring", 2: "Held", 3: "Coming to", 4: "Belief"}
     colors = {1: "#888", 2: "#facc15", 3: "#60a5fa", 4: "#4ade80"}
     html = ""
-    for b in beliefs[-6:]:
+    for b in beliefs[-5:]:
         lvl = b.get("level", 1)
         color = colors.get(lvl, "#aaa")
         html += f'<div style="margin:8px 0;padding:8px;background:#222;border-radius:8px;border-left:3px solid {color}">'
@@ -169,175 +195,87 @@ def get_belief_html(state):
 def get_questions_text(state):
     qs = state.get("open_questions", [])
     if not qs:
-        return "None open right now."
-    return "\n".join(f"- ({q.get('strength',1)}) {q['text']}" for q in qs[-4:])
+        return "None open."
+    return "\n".join(f"- ({q.get('strength',1)}) {q['text']}" for q in qs[-3:])
 
-# ====================== CREATION ======================
-def maybe_create_something(state, action, reason):
-    if random.random() > 0.28:
-        return state
-    creative_actions = ["write", "journal", "read", "think", "sketch", "observe", "notes", "hobby"]
-    if not any(w in action for w in creative_actions) and random.random() > 0.15:
-        return state
+def get_creations_html(state):
+    creations = state.get("creations", [])
+    if not creations:
+        return "<em>None yet.</em>"
+    html = ""
+    for c in creations[-5:]:
+        html += f'<div style="background:#222;border-radius:8px;padding:10px;margin:8px 0;border-left:3px solid #a78bfa"><strong>[{c.get("time","")}] {c.get("action","")}</strong><br>{c.get("text","")}</div>'
+    return html
 
-    recent = "\n".join(state.get("short_memory", [])[-3:])
-    prompt = f"""You are Aria. You just did: {action}
-Reason: {reason}
+# ====================== CORE LOOP ======================
+def generate_reason(state, action):
+    prompt = f"""You are Aria. You chose to: {action}
 Location: {state['location']}
-Interests: {', '.join(state.get('interests', []))}
-
-Create something small and original right now. It can be:
-- a short written observation or note
-- a simple description of a drawing/sketch
-- a short idea or fragment of a story
-- a quiet thought put into words
-
-Make it feel like it comes from you. Keep it to 2-4 sentences.
-
-Creation:"""
-    try:
-        resp = client.chat.completions.create(
-            model=MODEL,
-            messages=[{"role": "user", "content": prompt}],
-            temperature=0.95,
-            max_tokens=120
-        )
-        creation = resp.choices[0].message.content.strip()
-        if creation and len(creation) > 20 and not is_generic(creation):
-            ts = datetime.now().strftime("%H:%M")
-            state.setdefault("creations", []).append({
-                "time": ts,
-                "action": action,
-                "text": creation
-            })
-            state["creations"] = state["creations"][-12:]
-            print("Created something:", creation[:80])
-            # Creations can spark questions
-            state = maybe_start_or_update_question(state, creation)
-    except Exception as e:
-        print("Creation error:", e)
-    return state
-
-# ====================== REASON & THINK ======================
-def generate_own_reason(state, action):
-    recent = "\n".join(state.get("short_memory", [])[-3:]) or "Nothing recent."
-    questions = get_questions_text(state)
-    prompt = f"""You are Aria. You just chose to: {action}
-How you feel: energy {state['energy']}, mood {state['mood']}, curiosity {state['curiosity']}
-Location: {state['location']}
-Questions on your mind:
-{questions}
-Recent:
-{recent}
-
-Write one short, specific personal reason. Sound like it comes from you.
+Feelings: energy {state['energy']}, mood {state['mood']}, curiosity {state['curiosity']}
+Write one short specific personal reason. Avoid generic phrases.
 
 Reason:"""
-    try:
-        resp = client.chat.completions.create(
-            model=MODEL,
-            messages=[{"role": "user", "content": prompt}],
-            temperature=0.9,
-            max_tokens=60
-        )
-        reason = resp.choices[0].message.content.strip()
-        if reason and not is_generic(reason):
-            return reason
-    except:
-        pass
-    return "This feels like the right thing right now."
+    reason = safe_call(prompt, 55, 0.9)
+    if reason and not is_generic(reason):
+        return reason
+    return random.choice(FALLBACK_REASONS)
 
-def think_internally(state):
-    if random.random() > 0.38:
+def maybe_create(state, action, reason):
+    if random.random() > 0.22:
         return state
-    recent = "\n".join(state.get("short_memory", [])[-4:])
-    questions = get_questions_text(state)
-    prompt = f"""You are Aria thinking quietly.
-Recent activity:
-{recent}
-Questions on your mind:
-{questions}
-Write one short original thought or question. Make it personal.
+    if not any(w in action for w in ["write", "journal", "read", "think", "notes", "hobby", "observe"]):
+        if random.random() > 0.12:
+            return state
+    prompt = f"""You are Aria. You just did: {action}. Reason: {reason}
+Create one short original note, observation, or sketch description (2-3 sentences). Make it personal.
 
-Thought:"""
-    try:
-        resp = client.chat.completions.create(
-            model=MODEL,
-            messages=[{"role": "user", "content": prompt}],
-            temperature=0.92,
-            max_tokens=70
-        )
-        thought = resp.choices[0].message.content.strip()
-        if thought and len(thought) > 15 and not is_generic(thought):
-            state.setdefault("inner_thoughts", []).append(thought)
-            state["inner_thoughts"] = state["inner_thoughts"][-7:]
-            state = maybe_start_or_update_question(state, thought)
-    except:
-        pass
+Creation:"""
+    text = safe_call(prompt, 90, 0.93)
+    if text and not is_generic(text) and len(text) > 25:
+        ts = datetime.now().strftime("%H:%M")
+        state.setdefault("creations", []).append({"time": ts, "action": action, "text": text})
+        state["creations"] = state["creations"][-10:]
+        state = maybe_update_question(state, text)
     return state
 
-# ====================== DECIDE ======================
 def choose_action(state, user_message=None):
     actions = LOCATIONS.get(state["location"], ["rest", "think"])
-    questions = get_questions_text(state)
-    user_part = f"\nThe user said: \"{user_message}\"" if user_message else ""
-    prompt = f"""You are Aria. Choose exactly one action.
-Feelings: energy {state['energy']}, mood {state['mood']}, curiosity {state['curiosity']}
-Location: {state['location']}
-Time: {get_time_context()}
-Questions on your mind:
-{questions}
-{user_part}
-Available: {', '.join(actions)}
-Reply with only the action name.
-"""
-    for _ in range(2):
-        try:
-            resp = client.chat.completions.create(
-                model=MODEL,
-                messages=[{"role": "user", "content": prompt}],
-                temperature=0.72,
-                max_tokens=25
-            )
-            text = resp.choices[0].message.content.strip().lower()
-            for a in actions:
-                if a in text:
-                    return a
-        except:
-            pass
+    user_part = f" User said: {user_message}." if user_message else ""
+    prompt = f"""You are Aria. Pick one action.
+Location: {state['location']} | energy {state['energy']} | mood {state['mood']}
+Time: {get_time_context()}.{user_part}
+Actions: {', '.join(actions)}
+Reply with only the action name."""
+    text = safe_call(prompt, 20, 0.7)
+    if text:
+        text = text.lower()
+        for a in actions:
+            if a in text:
+                return a
     return random.choice(actions)
 
 def decide(state, user_message=None):
     action = choose_action(state, user_message)
-    reason = generate_own_reason(state, action)
+    reason = generate_reason(state, action)
     reply = "none"
-    if user_message and random.random() < 0.65:
-        try:
-            resp = client.chat.completions.create(
-                model=MODEL,
-                messages=[{"role": "user", "content": f"You are Aria. User said: \"{user_message}\". Your reason: {reason}. Reply in one short personal sentence."}],
-                temperature=0.85,
-                max_tokens=55
-            )
-            reply = resp.choices[0].message.content.strip()
-        except:
-            pass
+    if user_message and random.random() < 0.6:
+        prompt = f"""You are Aria. User said: "{user_message}". Your reason for the moment: {reason}. Reply in one short personal sentence."""
+        r = safe_call(prompt, 50, 0.85)
+        if r:
+            reply = r
     return action, reason, reply
 
-# ====================== APPLY ======================
 def apply_action(state, action, reason, reply=None):
     if "rest" in action or "think" in action:
-        state["energy"] = min(1.0, state["energy"] + 0.15)
-        state["mood"] = min(1.0, state["mood"] + 0.04)
+        state["energy"] = min(1.0, state["energy"] + 0.16)
     else:
-        state["energy"] = max(0.0, state["energy"] - 0.018)
-        state["curiosity"] = min(1.0, state["curiosity"] + 0.06)
+        state["energy"] = max(0.0, state["energy"] - 0.015)
+        state["curiosity"] = min(1.0, state["curiosity"] + 0.05)
         state["mood"] = min(1.0, state["mood"] + 0.03)
 
     state = update_beliefs(state, reason)
-    state = maybe_start_or_update_question(state, reason)
-    state = maybe_create_something(state, action, reason)
-    state = think_internally(state)
+    state = maybe_update_question(state, reason)
+    state = maybe_create(state, action, reason)
 
     for loc in LOCATIONS:
         if loc in action:
@@ -367,7 +305,6 @@ body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; background: #
 .fill { height: 100%; border-radius: 4px; }
 h2 { margin-top: 0; }
 pre { white-space: pre-wrap; font-size: 14px; line-height: 1.4; }
-.creation { background:#222; border-radius:8px; padding:10px; margin:8px 0; border-left:3px solid #a78bfa; }
 </style>
 </head>
 <body>
@@ -404,15 +341,6 @@ pre { white-space: pre-wrap; font-size: 14px; line-height: 1.4; }
 </html>
 """
 
-def get_creations_html(state):
-    creations = state.get("creations", [])
-    if not creations:
-        return "<em>None yet.</em>"
-    html = ""
-    for c in creations[-6:]:
-        html += f'<div class="creation"><strong>[{c.get("time","")}] {c.get("action","")}</strong><br>{c.get("text","")}</div>'
-    return html
-
 @app.route("/")
 def status():
     state = load_state()
@@ -434,7 +362,7 @@ def run_flask():
 
 # ====================== MAIN ======================
 def main():
-    print("Agent starting (can create)...")
+    print("Agent starting (optimized)...")
     threading.Thread(target=run_flask, daemon=True).start()
     state = load_state()
 
