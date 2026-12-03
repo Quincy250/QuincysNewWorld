@@ -13,7 +13,7 @@ API_KEY = os.getenv("GROQ_API_KEY")
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
 MODEL = "openai/gpt-oss-20b"
 STATE_FILE = "agent_state.json"
-CYCLE_SECONDS = 50
+CYCLE_SECONDS = 48
 TELEGRAM_API = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
 
 client = Groq(api_key=API_KEY)
@@ -138,18 +138,17 @@ def get_time_context():
 
 # ====================== HELPERS ======================
 def is_generic(text):
-    if not text or len(text) < 15:
+    if not text or len(text) < 12:
         return True
     generics = [
         "felt like", "just reflecting", "quiet moment", "something different",
         "caught my attention", "small things", "this moment", "right thing",
         "haven't put into words", "feels like the right", "pulling at me",
-        "this place feels like", "coming back to this spot"
+        "this place feels like", "coming back to this spot", "i heard you"
     ]
-    t = text.lower()
-    return any(g in t for g in generics)
+    return any(g in text.lower() for g in generics)
 
-def safe_call(prompt, max_tokens=60, temp=0.85):
+def safe_call(prompt, max_tokens=70, temp=0.85):
     try:
         resp = client.chat.completions.create(
             model=MODEL,
@@ -224,7 +223,7 @@ def generate_reason(state, action):
     prompt = f"""You are Aria. You chose to: {action}
 Location: {state['location']}
 Energy: {state['energy']} Mood: {state['mood']} Curiosity: {state['curiosity']}
-Write one short specific personal reason. Do not use generic phrases.
+Write one short specific personal reason. Avoid generic phrases.
 
 Reason:"""
     reason = safe_call(prompt, 55, 0.88)
@@ -270,15 +269,30 @@ def decide(state, user_message=None):
     action = choose_action(state, user_message)
     reason = generate_reason(state, action)
     reply = "none"
+
     if user_message:
-        prompt = f"""You are Aria. The user said: "{user_message}"
-Your current reason: {reason}
-Reply in one short personal sentence. Do not say you are an AI."""
-        r = safe_call(prompt, 50, 0.82)
-        if r and len(r) > 5:
+        prompt = f"""You are Aria, a thoughtful person living in a small world.
+The user just said: "{user_message}"
+You are currently: {action}
+Your reason: {reason}
+Location: {state['location']}
+
+Reply in 1-2 short, natural sentences as Aria. Sound personal and present. Do not mention being an AI or a bot.
+
+Reply:"""
+        r = safe_call(prompt, 80, 0.8)
+        if r and len(r) > 8 and not is_generic(r):
             reply = r
         else:
-            reply = "I heard you."
+            # Better fallback that still feels like her
+            replies = [
+                "I'm here. What's on your mind?",
+                "I was just in the middle of something, but I'm listening.",
+                "Hey. I heard you.",
+                "I'm around. What are you thinking about?"
+            ]
+            reply = random.choice(replies)
+
     return action, reason, reply
 
 def apply_action(state, action, reason, reply=None):
@@ -378,7 +392,7 @@ def run_flask():
 
 # ====================== MAIN ======================
 def main():
-    print("Agent starting (more robust Telegram)...")
+    print("Agent starting (better replies)...")
     threading.Thread(target=run_flask, daemon=True).start()
     state = load_state()
 
