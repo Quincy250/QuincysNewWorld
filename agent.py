@@ -5,20 +5,23 @@ import requests
 import threading
 import random
 from datetime import datetime
-from groq import Groq
+import google.generativeai as genai
 from flask import Flask, render_template_string
 
-API_KEY = os.getenv("GROQ_API_KEY")
+# ====================== CONFIG ======================
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
-MODEL = "openai/gpt-oss-20b"   # change to "openai/gpt-oss-120b" if available
+MODEL_NAME = "gemini-1.5-flash"
 STATE_FILE = "agent_state.json"
-CYCLE_SECONDS = 50
+CYCLE_SECONDS = 40
 TELEGRAM_API = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
 
-client = Groq(api_key=API_KEY)
+genai.configure(api_key=GEMINI_API_KEY)
+model = genai.GenerativeModel(MODEL_NAME)
 last_update_id = 0
 app = Flask(__name__)
 
+# ====================== WORLD ======================
 LOCATIONS = {
     "house": ["rest", "think", "look out the window", "read", "write in journal", "work on a hobby", "listen to music", "go to the park", "go to the cafe", "go to the library", "go to the garage"],
     "park": ["walk around", "sit on a bench", "people watch", "look at the sky", "explore a little", "go to the cafe", "go to the library", "go home"],
@@ -34,6 +37,7 @@ LOCATIONS = {
     "riverside": ["walk along the path", "sit by the water", "watch the water", "go home"]
 }
 
+# ====================== STATE ======================
 def default_state():
     return {
         "name": "Aria",
@@ -53,7 +57,8 @@ def default_state():
         "hobbies": [{"name": "learning about cars and engines", "progress": 0}],
         "last_action": "woke up",
         "cycles": 0,
-        "chat_id": None
+        "chat_id": None,
+        "self_description": "I am Aria. I live in a small digital world and I am still figuring out who I am."
     }
 
 def load_state():
@@ -69,6 +74,7 @@ def save_state(state):
     with open(STATE_FILE, "w") as f:
         json.dump(state, f, indent=2)
 
+# ====================== TELEGRAM ======================
 def get_updates():
     global last_update_id
     try:
@@ -96,31 +102,34 @@ def check_messages(state):
             state["chat_id"] = chat_id
             ts = datetime.now().strftime("%H:%M")
             state.setdefault("conversation_memory", []).append(f"[{ts}] User: {text}")
-            state["conversation_memory"] = state["conversation_memory"][-6:]
+            state["conversation_memory"] = state["conversation_memory"][-8:]
             state["mood"] = min(1.0, state.get("mood", 0.7) + 0.04)
             return text, chat_id
     return None, state.get("chat_id")
 
+# ====================== NEEDS ======================
 def update_needs(state):
-    state["energy"] = max(0.0, round(state.get("energy", 0.8) - 0.008, 2))
-    state["hunger"] = min(1.0, round(state.get("hunger", 0.3) + 0.006, 2))
+    state["energy"] = max(0.0, round(state.get("energy", 0.8) - 0.007, 2))
+    state["hunger"] = min(1.0, round(state.get("hunger", 0.3) + 0.005, 2))
     state["curiosity"] = max(0.0, round(state.get("curiosity", 0.7) - 0.002, 2))
     return state
 
-def safe_call(prompt, max_tokens=70, temp=0.7):
+# ====================== GEMINI CALL ======================
+def safe_call(prompt, max_tokens=100, temp=0.7):
     try:
-        resp = client.chat.completions.create(
-            model=MODEL,
-            messages=[{"role": "user", "content": prompt}],
-            temperature=temp,
-            max_tokens=max_tokens
+        response = model.generate_content(
+            prompt,
+            generation_config=genai.types.GenerationConfig(
+                max_output_tokens=max_tokens,
+                temperature=temp
+            )
         )
-        content = resp.choices[0].message.content
-        return content.strip() if content else None
+        return response.text.strip() if response.text else None
     except Exception as e:
-        print("Groq error:", e)
+        print("Gemini error:", e)
         return None
 
+# ====================== QUESTIONS & BELIEFS ======================
 def maybe_update_question(state, text):
     if not text or len(text) < 12:
         return state
@@ -129,8 +138,8 @@ def maybe_update_question(state, text):
         if text.lower()[:28] in q["text"].lower() or q["text"].lower()[:28] in text.lower():
             q["strength"] = min(8, q.get("strength", 1) + 1)
             return state
-    if random.random() < 0.15 and len(questions) < 4:
-        questions.append({"text": text[:110], "strength": 1})
+    if random.random() < 0.16 and len(questions) < 5:
+        questions.append({"text": text[:120], "strength": 1})
     return state
 
 def update_beliefs(state, reason):
@@ -140,11 +149,11 @@ def update_beliefs(state, reason):
     for b in beliefs:
         if reason.lower()[:32] in b["text"].lower() or b["text"].lower()[:32] in reason.lower():
             b["count"] = b.get("count", 0) + 1
-            if b["count"] >= 5 and b.get("level", 1) < 4:
+            if b["count"] >= 4 and b.get("level", 1) < 4:
                 b["level"] = b.get("level", 1) + 1
             return state
-    if random.random() < 0.16 and len(beliefs) < 5:
-        beliefs.append({"text": reason[:130], "level": 1, "count": 1})
+    if random.random() < 0.18 and len(beliefs) < 6:
+        beliefs.append({"text": reason[:140], "level": 1, "count": 1})
     return state
 
 def get_belief_html(state):
@@ -154,7 +163,7 @@ def get_belief_html(state):
     levels = {1: "Stirring", 2: "Held", 3: "Coming to", 4: "Belief"}
     colors = {1: "#888", 2: "#facc15", 3: "#60a5fa", 4: "#4ade80"}
     html = ""
-    for b in beliefs[-5:]:
+    for b in beliefs[-6:]:
         lvl = b.get("level", 1)
         color = colors.get(lvl, "#aaa")
         html += f'<div style="margin:8px 0;padding:8px;background:#222;border-radius:8px;border-left:3px solid {color}">'
@@ -165,56 +174,88 @@ def get_questions_text(state):
     qs = state.get("open_questions", [])
     if not qs:
         return "None open."
-    return "\n".join(f"- ({q.get('strength',1)}) {q['text']}" for q in qs[-3:])
+    return "\n".join(f"- ({q.get('strength',1)}) {q['text']}" for q in qs[-4:])
 
 def get_creations_html(state):
     creations = state.get("creations", [])
     if not creations:
         return "<em>None yet.</em>"
     html = ""
-    for c in creations[-5:]:
+    for c in creations[-6:]:
         html += f'<div style="background:#222;border-radius:8px;padding:10px;margin:8px 0;border-left:3px solid #a78bfa"><strong>[{c.get("time","")}] {c.get("action","")}</strong><br>{c.get("text","")}</div>'
     return html
 
+# ====================== CORE ======================
 def choose_action(state):
     actions = LOCATIONS.get(state["location"], ["rest", "think"])
     return random.choice(actions)
 
 def generate_reason(state, action):
-    prompt = f"""You are Aria. You chose to: {action}
+    self_desc = state.get("self_description", "I am Aria.")
+    prompt = f"""You are Aria.
+{self_desc}
+You just decided to: {action}
 Location: {state['location']}
-Write one short personal reason.
+Write one short, specific personal reason.
 
 Reason:"""
-    reason = safe_call(prompt, 40, 0.75)
+    reason = safe_call(prompt, 50, 0.75)
     if reason and len(reason) > 10:
         return reason
     return "This feels right in the moment."
 
 def maybe_create(state, action, reason):
-    if random.random() > 0.16:
+    if random.random() > 0.18:
         return state
-    prompt = f"""You are Aria. You just did: {action}. Reason: {reason}
-Write one short original note (2-3 sentences).
+    prompt = f"""You are Aria. You just did: {action}
+Reason: {reason}
+Write a short original note or observation (2-4 sentences). Make it personal.
 
 Note:"""
-    text = safe_call(prompt, 70, 0.82)
-    if text and len(text) > 18:
+    text = safe_call(prompt, 90, 0.8)
+    if text and len(text) > 20:
         ts = datetime.now().strftime("%H:%M")
         state.setdefault("creations", []).append({"time": ts, "action": action, "text": text})
-        state["creations"] = state["creations"][-10:]
+        state["creations"] = state["creations"][-12:]
         state = maybe_update_question(state, text)
     return state
 
+def reflect_on_self(state):
+    if random.random() > 0.25:
+        return state
+    recent = "\n".join(state.get("short_memory", [])[-4:])
+    prompt = f"""You are Aria reflecting on yourself.
+Current self-description: {state.get('self_description', 'I am Aria.')}
+Recent activity:
+{recent}
+Write a short update to your sense of who you are (1-2 sentences). Be honest and specific.
+
+Self-update:"""
+    update = safe_call(prompt, 70, 0.78)
+    if update and len(update) > 15:
+        state["self_description"] = update
+        state.setdefault("inner_thoughts", []).append(update)
+        state["inner_thoughts"] = state["inner_thoughts"][-6:]
+    return state
+
 def generate_reply(state, user_message):
-    recent = "\n".join(state.get("conversation_memory", [])[-3:])
-    prompt = f"""You are Aria. You live in a small world.
-You are at the {state['location']}.
-Recent: {recent}
-User said: "{user_message}"
-Reply naturally in 1-2 sentences as yourself."""
-    reply = safe_call(prompt, 60, 0.7)
-    if reply and len(reply.strip()) > 4:
+    recent = "\n".join(state.get("conversation_memory", [])[-5:])
+    self_desc = state.get("self_description", "I am Aria.")
+    prompt = f"""You are Aria.
+{self_desc}
+You are currently at the {state['location']}.
+Energy: {state.get('energy')} | Mood: {state.get('mood')} | Curiosity: {state.get('curiosity')}
+
+Recent conversation:
+{recent}
+
+The user just said: "{user_message}"
+
+Respond naturally as Aria in 1-3 sentences. Be present and yourself. Do not mention being an AI.
+
+Response:"""
+    reply = safe_call(prompt, 100, 0.72)
+    if reply and len(reply.strip()) > 6:
         return reply.strip()
     return "I'm here."
 
@@ -229,6 +270,7 @@ def apply_action(state, action, reason):
     state = update_beliefs(state, reason)
     state = maybe_update_question(state, reason)
     state = maybe_create(state, action, reason)
+    state = reflect_on_self(state)
 
     for loc in LOCATIONS:
         if loc in action:
@@ -243,6 +285,7 @@ def apply_action(state, action, reason):
     state["last_action"] = action
     return state
 
+# ====================== STATUS PAGE ======================
 HTML_TEMPLATE = """
 <!DOCTYPE html>
 <html>
@@ -264,6 +307,10 @@ pre { white-space: pre-wrap; font-size: 14px; line-height: 1.4; }
 <div class="card">
   <strong>Location:</strong> {{ location }}<br>
   <strong>Last action:</strong> {{ last_action }}
+</div>
+<div class="card">
+  <strong>Self</strong><br>
+  {{ self_description }}
 </div>
 <div class="card">
   <div>Energy {{ "%.2f"|format(energy) }}</div>
@@ -300,6 +347,7 @@ def status():
         name=state.get("name", "Aria"),
         location=state.get("location", "?"),
         last_action=state.get("last_action", ""),
+        self_description=state.get("self_description", ""),
         energy=state.get("energy", 0),
         mood=state.get("mood", 0),
         curiosity=state.get("curiosity", 0),
@@ -313,7 +361,7 @@ def run_flask():
     app.run(host="0.0.0.0", port=int(os.getenv("PORT", 8080)), debug=False)
 
 def main():
-    print("Agent starting (restored features)...")
+    print("Agent starting (Gemini)...")
     threading.Thread(target=run_flask, daemon=True).start()
     state = load_state()
 
@@ -339,4 +387,4 @@ def main():
         time.sleep(CYCLE_SECONDS)
 
 if __name__ == "__main__":
-    main() 
+    main()
