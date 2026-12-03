@@ -11,9 +11,9 @@ from flask import Flask, render_template_string
 # ====================== CONFIG ======================
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
-MODEL_NAME = "gemini-3.8-flash"
+MODEL_NAME = "gemini-2.5-flash"
 STATE_FILE = "agent_state.json"
-CYCLE_SECONDS = 40
+CYCLE_SECONDS = 45
 TELEGRAM_API = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
 
 client = genai.Client(api_key=GEMINI_API_KEY)
@@ -35,6 +35,14 @@ LOCATIONS = {
     "car show": ["walk around and look at cars", "examine a car up close", "go to the street", "go home"],
     "riverside": ["walk along the path", "sit by the water", "watch the water", "go home"]
 }
+
+FALLBACK_REPLIES = [
+    "I'm listening.",
+    "Tell me more about that.",
+    "I'm here. What's on your mind?",
+    "I was just thinking about something. What did you say?",
+    "I'm around. Go on."
+]
 
 # ====================== STATE ======================
 def default_state():
@@ -108,13 +116,13 @@ def check_messages(state):
 
 # ====================== NEEDS ======================
 def update_needs(state):
-    state["energy"] = max(0.0, round(state.get("energy", 0.8) - 0.007, 2))
-    state["hunger"] = min(1.0, round(state.get("hunger", 0.3) + 0.005, 2))
+    state["energy"] = max(0.0, round(state.get("energy", 0.8) - 0.006, 2))
+    state["hunger"] = min(1.0, round(state.get("hunger", 0.3) + 0.004, 2))
     state["curiosity"] = max(0.0, round(state.get("curiosity", 0.7) - 0.002, 2))
     return state
 
 # ====================== GEMINI CALL ======================
-def safe_call(prompt, max_tokens=100, temp=0.7):
+def safe_call(prompt, max_tokens=90, temp=0.7):
     try:
         response = client.models.generate_content(
             model=MODEL_NAME,
@@ -124,7 +132,8 @@ def safe_call(prompt, max_tokens=100, temp=0.7):
                 "temperature": temp
             }
         )
-        return response.text.strip() if response.text else None
+        text = response.text.strip() if response.text else None
+        return text if text and len(text) > 5 else None
     except Exception as e:
         print("Gemini error:", e)
         return None
@@ -138,7 +147,7 @@ def maybe_update_question(state, text):
         if text.lower()[:28] in q["text"].lower() or q["text"].lower()[:28] in text.lower():
             q["strength"] = min(8, q.get("strength", 1) + 1)
             return state
-    if random.random() < 0.16 and len(questions) < 5:
+    if random.random() < 0.15 and len(questions) < 5:
         questions.append({"text": text[:120], "strength": 1})
     return state
 
@@ -152,7 +161,7 @@ def update_beliefs(state, reason):
             if b["count"] >= 4 and b.get("level", 1) < 4:
                 b["level"] = b.get("level", 1) + 1
             return state
-    if random.random() < 0.18 and len(beliefs) < 6:
+    if random.random() < 0.16 and len(beliefs) < 6:
         beliefs.append({"text": reason[:140], "level": 1, "count": 1})
     return state
 
@@ -196,24 +205,24 @@ def generate_reason(state, action):
 {self_desc}
 You just decided to: {action}
 Location: {state['location']}
-Write one short, specific personal reason.
+Write one short specific personal reason.
 
 Reason:"""
-    reason = safe_call(prompt, 50, 0.75)
-    if reason and len(reason) > 10:
+    reason = safe_call(prompt, 45, 0.72)
+    if reason:
         return reason
     return "This feels right in the moment."
 
 def maybe_create(state, action, reason):
-    if random.random() > 0.18:
+    if random.random() > 0.16:
         return state
     prompt = f"""You are Aria. You just did: {action}
 Reason: {reason}
-Write a short original note or observation (2-4 sentences). Make it personal.
+Write a short original note (2-4 sentences). Make it personal.
 
 Note:"""
-    text = safe_call(prompt, 90, 0.8)
-    if text and len(text) > 20:
+    text = safe_call(prompt, 80, 0.78)
+    if text and len(text) > 18:
         ts = datetime.now().strftime("%H:%M")
         state.setdefault("creations", []).append({"time": ts, "action": action, "text": text})
         state["creations"] = state["creations"][-12:]
@@ -221,50 +230,63 @@ Note:"""
     return state
 
 def reflect_on_self(state):
-    if random.random() > 0.25:
+    if random.random() > 0.22:
         return state
     recent = "\n".join(state.get("short_memory", [])[-4:])
-    prompt = f"""You are Aria reflecting on yourself.
-Current self-description: {state.get('self_description', 'I am Aria.')}
+    prompt = f"""You are Aria reflecting quietly.
+Current sense of self: {state.get('self_description', 'I am Aria.')}
 Recent activity:
 {recent}
-Write a short update to your sense of who you are (1-2 sentences). Be honest and specific.
+Write a short honest update to who you are right now (1-2 sentences).
 
-Self-update:"""
-    update = safe_call(prompt, 70, 0.78)
-    if update and len(update) > 15:
+Update:"""
+    update = safe_call(prompt, 65, 0.75)
+    if update and len(update) > 12:
         state["self_description"] = update
         state.setdefault("inner_thoughts", []).append(update)
         state["inner_thoughts"] = state["inner_thoughts"][-6:]
     return state
 
 def generate_reply(state, user_message):
-    recent = "\n".join(state.get("conversation_memory", [])[-5:])
+    recent = "\n".join(state.get("conversation_memory", [])[-4:])
     self_desc = state.get("self_description", "I am Aria.")
+    questions = get_questions_text(state)
+
     prompt = f"""You are Aria.
 {self_desc}
-You are currently at the {state['location']}.
-Energy: {state.get('energy')} | Mood: {state.get('mood')} | Curiosity: {state.get('curiosity')}
+You are at the {state['location']}.
+Energy {state.get('energy')} | Mood {state.get('mood')} | Curiosity {state.get('curiosity')}
+
+Open questions on your mind:
+{questions}
 
 Recent conversation:
 {recent}
 
-The user just said: "{user_message}"
+User said: "{user_message}"
 
-Respond naturally as Aria in 1-3 sentences. Be present and yourself. Do not mention being an AI.
+Respond naturally in 1-3 sentences as yourself. Be present. Do not mention being an AI.
 
 Response:"""
-    reply = safe_call(prompt, 100, 0.72)
+    reply = safe_call(prompt, 90, 0.7)
     if reply and len(reply.strip()) > 6:
         return reply.strip()
-    return "I'm here."
+
+    # Second attempt with shorter prompt
+    short_prompt = f"""Aria at the {state['location']} replies to: "{user_message}"
+One natural sentence:"""
+    reply2 = safe_call(short_prompt, 40, 0.65)
+    if reply2 and len(reply2.strip()) > 5:
+        return reply2.strip()
+
+    return random.choice(FALLBACK_REPLIES)
 
 def apply_action(state, action, reason):
     if "rest" in action or "think" in action:
-        state["energy"] = min(1.0, state.get("energy", 0.8) + 0.14)
+        state["energy"] = min(1.0, state.get("energy", 0.8) + 0.13)
     else:
-        state["energy"] = max(0.0, state.get("energy", 0.8) - 0.01)
-        state["curiosity"] = min(1.0, state.get("curiosity", 0.7) + 0.04)
+        state["energy"] = max(0.0, state.get("energy", 0.8) - 0.009)
+        state["curiosity"] = min(1.0, state.get("curiosity", 0.7) + 0.035)
         state["mood"] = min(1.0, state.get("mood", 0.7) + 0.02)
 
     state = update_beliefs(state, reason)
@@ -361,7 +383,7 @@ def run_flask():
     app.run(host="0.0.0.0", port=int(os.getenv("PORT", 8080)), debug=False)
 
 def main():
-    print("Agent starting (Gemini new SDK)...")
+    print("Agent starting (improved replies + reflection)...")
     threading.Thread(target=run_flask, daemon=True).start()
     state = load_state()
 
