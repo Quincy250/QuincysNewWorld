@@ -15,7 +15,7 @@ client = Groq(api_key=API_KEY)
 
 # === SIMPLE WORLD ===
 LOCATIONS = {
-    "nest": ["rest", "think", "draw", "look around"],
+    "house": ["rest", "think", "draw", "look around"],
     "park": ["walk around", "look at birds", "sit on bench", "go to cafe", "go home"],
     "cafe": ["drink something", "people watch", "draw", "go to park", "go home"],
     "shop": ["look at items", "buy snack", "go home"]
@@ -24,8 +24,8 @@ LOCATIONS = {
 # === DEFAULT STATE ===
 def default_state():
     return {
-        "name": "Pino",
-        "location": "nest",
+        "name": "Quincy",
+        "location": "house",
         "energy": 0.8,
         "hunger": 0.3,
         "curiosity": 0.6,
