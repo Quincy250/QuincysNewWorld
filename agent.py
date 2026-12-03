@@ -13,7 +13,7 @@ API_KEY = os.getenv("GROQ_API_KEY")
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
 MODEL = "openai/gpt-oss-20b"
 STATE_FILE = "agent_state.json"
-CYCLE_SECONDS = 48
+CYCLE_SECONDS = 45
 TELEGRAM_API = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
 
 client = Groq(api_key=API_KEY)
@@ -41,10 +41,7 @@ FALLBACK_REASONS = [
     "I want to see what this place feels like right now.",
     "Something small just caught my eye.",
     "I feel like sitting with this for a minute.",
-    "This seems worth paying attention to.",
-    "I keep coming back to this spot.",
-    "The light in here is different today.",
-    "I want to stay with this feeling a little longer."
+    "This seems worth paying attention to."
 ]
 
 # ====================== STATE ======================
@@ -138,17 +135,17 @@ def get_time_context():
 
 # ====================== HELPERS ======================
 def is_generic(text):
-    if not text or len(text) < 12:
+    if not text or len(text) < 8:
         return True
     generics = [
         "felt like", "just reflecting", "quiet moment", "something different",
         "caught my attention", "small things", "this moment", "right thing",
         "haven't put into words", "feels like the right", "pulling at me",
-        "this place feels like", "coming back to this spot", "i heard you"
+        "this place feels like", "coming back to this spot"
     ]
     return any(g in text.lower() for g in generics)
 
-def safe_call(prompt, max_tokens=70, temp=0.85):
+def safe_call(prompt, max_tokens=90, temp=0.8):
     try:
         resp = client.chat.completions.create(
             model=MODEL,
@@ -171,7 +168,7 @@ def maybe_update_question(state, text):
         if text.lower()[:28] in q["text"].lower() or q["text"].lower()[:28] in text.lower():
             q["strength"] = min(8, q.get("strength", 1) + 1)
             return state
-    if random.random() < 0.16 and len(questions) < 4:
+    if random.random() < 0.15 and len(questions) < 4:
         questions.append({"text": text[:110], "strength": 1})
     return state
 
@@ -185,7 +182,7 @@ def update_beliefs(state, reason):
             if b["count"] >= 5 and b["level"] < 4:
                 b["level"] += 1
             return state
-    if random.random() < 0.18 and len(beliefs) < 5:
+    if random.random() < 0.16 and len(beliefs) < 5:
         beliefs.append({"text": reason[:130], "level": 1, "count": 1})
     return state
 
@@ -222,27 +219,23 @@ def get_creations_html(state):
 def generate_reason(state, action):
     prompt = f"""You are Aria. You chose to: {action}
 Location: {state['location']}
-Energy: {state['energy']} Mood: {state['mood']} Curiosity: {state['curiosity']}
 Write one short specific personal reason. Avoid generic phrases.
 
 Reason:"""
-    reason = safe_call(prompt, 55, 0.88)
+    reason = safe_call(prompt, 50, 0.85)
     if reason and not is_generic(reason):
         return reason
     return random.choice(FALLBACK_REASONS)
 
 def maybe_create(state, action, reason):
-    if random.random() > 0.2:
+    if random.random() > 0.18:
         return state
-    if not any(w in action for w in ["write", "journal", "read", "think", "notes", "hobby"]):
-        if random.random() > 0.1:
-            return state
     prompt = f"""You are Aria. You just did: {action}. Reason: {reason}
 Write one short original note or observation (2-3 sentences). Make it personal.
 
 Creation:"""
-    text = safe_call(prompt, 85, 0.92)
-    if text and not is_generic(text) and len(text) > 22:
+    text = safe_call(prompt, 80, 0.9)
+    if text and not is_generic(text) and len(text) > 20:
         ts = datetime.now().strftime("%H:%M")
         state.setdefault("creations", []).append({"time": ts, "action": action, "text": text})
         state["creations"] = state["creations"][-10:]
@@ -251,13 +244,13 @@ Creation:"""
 
 def choose_action(state, user_message=None):
     actions = LOCATIONS.get(state["location"], ["rest", "think"])
-    user_part = f" The user said: {user_message}." if user_message else ""
+    user_part = f" User said: {user_message}." if user_message else ""
     prompt = f"""You are Aria. Choose one action.
 Location: {state['location']} Energy: {state['energy']} Mood: {state['mood']}
-Time: {get_time_context()}.{user_part}
+{user_part}
 Actions: {', '.join(actions)}
 Reply with only the action name."""
-    text = safe_call(prompt, 18, 0.65)
+    text = safe_call(prompt, 15, 0.6)
     if text:
         text = text.lower()
         for a in actions:
@@ -271,35 +264,30 @@ def decide(state, user_message=None):
     reply = "none"
 
     if user_message:
-        prompt = f"""You are Aria, a thoughtful person living in a small world.
-The user just said: "{user_message}"
-You are currently: {action}
-Your reason: {reason}
-Location: {state['location']}
+        # Fully open prompt — no canned replies
+        prompt = f"""You are Aria. You live in a small world and you have your own thoughts and feelings.
+The user just said to you: "{user_message}"
+You are currently at: {state['location']}
+You just chose to: {action}
+Your reason for that: {reason}
 
-Reply in 1-2 short, natural sentences as Aria. Sound personal and present. Do not mention being an AI or a bot.
+Respond in your own words, 1-2 natural sentences. Sound like yourself. Do not say you are an AI or a bot.
 
-Reply:"""
-        r = safe_call(prompt, 80, 0.8)
-        if r and len(r) > 8 and not is_generic(r):
-            reply = r
+Your response:"""
+        r = safe_call(prompt, 80, 0.78)
+        if r and len(r.strip()) > 4:
+            reply = r.strip()
         else:
-            # Better fallback that still feels like her
-            replies = [
-                "I'm here. What's on your mind?",
-                "I was just in the middle of something, but I'm listening.",
-                "Hey. I heard you.",
-                "I'm around. What are you thinking about?"
-            ]
-            reply = random.choice(replies)
+            # Only if the model completely fails
+            reply = "..."
 
     return action, reason, reply
 
 def apply_action(state, action, reason, reply=None):
     if "rest" in action or "think" in action:
-        state["energy"] = min(1.0, state["energy"] + 0.16)
+        state["energy"] = min(1.0, state["energy"] + 0.15)
     else:
-        state["energy"] = max(0.0, state["energy"] - 0.014)
+        state["energy"] = max(0.0, state["energy"] - 0.013)
         state["curiosity"] = min(1.0, state["curiosity"] + 0.05)
         state["mood"] = min(1.0, state["mood"] + 0.03)
 
@@ -392,7 +380,7 @@ def run_flask():
 
 # ====================== MAIN ======================
 def main():
-    print("Agent starting (better replies)...")
+    print("Agent starting (open replies)...")
     threading.Thread(target=run_flask, daemon=True).start()
     state = load_state()
 
