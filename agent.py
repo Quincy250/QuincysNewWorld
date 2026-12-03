@@ -18,7 +18,6 @@ TELEGRAM_API = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
 
 client = Groq(api_key=API_KEY)
 last_update_id = 0
-
 app = Flask(__name__)
 
 # ====================== WORLD ======================
@@ -37,8 +36,6 @@ LOCATIONS = {
     "riverside": ["walk along the path", "sit by the water", "watch the water", "go home"]
 }
 
-FALLBACK_ACTIONS = ["think", "look out the window", "read", "walk around", "sit on a bench", "people watch", "examine an engine", "research how cars work"]
-
 # ====================== STATE ======================
 def default_state():
     return {
@@ -53,10 +50,8 @@ def default_state():
         "long_memory": ["I get excited when I discover something new."],
         "conversation_memory": [],
         "interests": ["learning new things", "cars", "engines"],
-        "interest_counts": {"cars": 0, "engines": 0, "learning": 0},
-        "hobbies": [
-            {"name": "learning about cars and engines", "progress": 0}
-        ],
+        "beliefs": [],          # {"text": "...", "level": 1-4, "count": 0, "last_seen": "..."}
+        "hobbies": [{"name": "learning about cars and engines", "progress": 0}],
         "last_action": "woke up",
         "cycles": 0,
         "chat_id": None
@@ -120,19 +115,59 @@ def get_time_context():
     if 18 <= h < 22: return "evening"
     return "night"
 
+# ====================== BELIEF ENGINE ======================
+def update_beliefs(state, reason):
+    beliefs = state.setdefault("beliefs", [])
+    # Strengthen matching beliefs
+    for b in beliefs:
+        if any(word in reason.lower() for word in b["text"].lower().split()[:4]):
+            b["count"] = b.get("count", 0) + 1
+            b["last_seen"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+            if b["count"] >= 3 and b["level"] < 4:
+                b["level"] += 1
+                print(f"Belief strengthened to level {b['level']}: {b['text']}")
+            return state
+
+    # Occasionally create a new stirring thought
+    if random.random() < 0.25 and len(beliefs) < 6:
+        new_thought = reason if len(reason) > 10 else "I wonder about the things I keep noticing."
+        beliefs.append({
+            "text": new_thought[:120],
+            "level": 1,
+            "count": 1,
+            "last_seen": datetime.now().strftime("%Y-%m-%d %H:%M")
+        })
+        print(f"New stirring thought: {new_thought[:80]}")
+    return state
+
+def get_belief_text(state):
+    beliefs = state.get("beliefs", [])
+    if not beliefs:
+        return "None yet."
+    lines = []
+    levels = {1: "Stirring", 2: "Held", 3: "Coming to", 4: "Belief"}
+    for b in beliefs[-5:]:
+        lines.append(f"- [{levels.get(b['level'], '?')}] {b['text']}")
+    return "\n".join(lines)
+
 # ====================== DECISION ======================
 def build_prompt(state, user_message=None):
     actions = LOCATIONS.get(state["location"], ["rest", "think"])
+    belief_text = get_belief_text(state)
     user_part = f"\nThe user said: \"{user_message}\"" if user_message else ""
-    return f"""You are Aria. Pick exactly one action.
+    return f"""You are Aria. Choose one action.
 
 Location: {state['location']}
 Energy: {state['energy']} | Mood: {state['mood']} | Curiosity: {state['curiosity']}
 It is {get_time_context()}.
 
+Current beliefs and thoughts:
+{belief_text}
+
 Available actions: {', '.join(actions)}
 {user_part}
 
+Let stronger beliefs influence what you choose to do.
 Reply ONLY in this format:
 ACTION: one action from the list
 REASON: one short sentence
@@ -154,10 +189,9 @@ def decide(state, user_message=None):
                 return text
         except Exception as e:
             print("Groq error:", e)
-    # Varied fallback
-    actions = LOCATIONS.get(state["location"], FALLBACK_ACTIONS)
+    actions = LOCATIONS.get(state["location"], ["think", "look out the window"])
     choice = random.choice(actions)
-    return f"ACTION: {choice}\nREASON: I felt like doing something different.\nREPLY: none"
+    return f"ACTION: {choice}\nREASON: I felt like doing something.\nREPLY: none"
 
 def parse_response(text):
     action, reason, reply = "think", "just reflecting", "none"
@@ -170,7 +204,7 @@ def parse_response(text):
         elif line.upper().startswith("REPLY:"):
             reply = line.split(":", 1)[1].strip()
     if len(action) < 3:
-        action = random.choice(FALLBACK_ACTIONS)
+        action = random.choice(["think", "look out the window", "read"])
     return action, reason, reply
 
 def apply_action(state, action, reason, reply=None):
@@ -180,6 +214,9 @@ def apply_action(state, action, reason, reply=None):
         state["energy"] = max(0.0, state["energy"] - 0.02)
         state["curiosity"] = min(1.0, state["curiosity"] + 0.08)
         state["mood"] = min(1.0, state["mood"] + 0.04)
+
+    # Update beliefs based on reason
+    state = update_beliefs(state, reason)
 
     # Movement
     for loc in LOCATIONS:
@@ -214,6 +251,7 @@ Energy {{"%.2f"|format(energy)}}<div class="bar"><div class="fill" style="width:
 Mood {{"%.2f"|format(mood)}}<div class="bar"><div class="fill" style="width:{{mood*100}}%;background:#60a5fa"></div></div>
 Curiosity {{"%.2f"|format(curiosity)}}<div class="bar"><div class="fill" style="width:{{curiosity*100}}%;background:#facc15"></div></div>
 </div>
+<div class="card"><strong>Beliefs</strong><pre>{{beliefs}}</pre></div>
 <div class="card"><strong>Interests</strong><pre>{{interests}}</pre></div>
 <div class="card"><strong>Recent</strong><pre>{{recent}}</pre></div>
 </body></html>
@@ -229,6 +267,7 @@ def status():
         energy=state.get("energy",0),
         mood=state.get("mood",0),
         curiosity=state.get("curiosity",0),
+        beliefs=get_belief_text(state),
         interests="\n".join(f"- {i}" for i in state.get("interests",[])),
         recent="\n".join(state.get("short_memory",[])[-6:]) or "—")
 
@@ -237,7 +276,7 @@ def run_flask():
 
 # ====================== MAIN ======================
 def main():
-    print("Agent starting (varied fallback)...")
+    print("Agent starting (belief engine)...")
     threading.Thread(target=run_flask, daemon=True).start()
     state = load_state()
 
@@ -248,7 +287,7 @@ def main():
 
         user_msg, chat_id = check_messages(state)
         decision = decide(state, user_msg)
-        print("RAW:", decision[:200])
+        print("RAW:", decision[:220])
 
         action, reason, reply = parse_response(decision)
         state = apply_action(state, action, reason, reply)
@@ -256,6 +295,7 @@ def main():
 
         print(f"Action: {action} | Reason: {reason}")
         print(f"Loc: {state['location']} | E: {state['energy']:.2f} | M: {state['mood']:.2f}")
+        print("Beliefs:", len(state.get("beliefs", [])))
 
         if chat_id and reply and reply.lower() not in ["none", ""]:
             send_message(chat_id, reply)
