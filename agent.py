@@ -10,7 +10,7 @@ from flask import Flask, render_template_string
 
 API_KEY = os.getenv("GROQ_API_KEY")
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
-MODEL = "openai/gpt-oss-20b"
+MODEL = "openai/gpt-oss-20b"   # or "openai/gpt-oss-120b" if it works
 STATE_FILE = "agent_state.json"
 CYCLE_SECONDS = 60
 TELEGRAM_API = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
@@ -99,7 +99,8 @@ def generate_reply(state, user_message):
     recent = "\n".join(state.get("conversation_memory", [])[-3:])
     prompt = f"""You are Aria. You live in a small world.
 You are at the {state['location']}.
-Recent: {recent}
+Recent conversation:
+{recent}
 User said: "{user_message}"
 Reply naturally in 1-2 sentences as yourself."""
     reply = safe_call(prompt, 70, 0.7)
@@ -151,7 +152,7 @@ def run_flask():
     app.run(host="0.0.0.0", port=int(os.getenv("PORT", 8080)), debug=False)
 
 def main():
-    print("Agent starting (lighter)...")
+    print("Agent starting (lighter + working model)...")
     threading.Thread(target=run_flask, daemon=True).start()
     state = load_state()
     while True:
