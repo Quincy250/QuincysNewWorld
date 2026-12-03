@@ -5,19 +5,18 @@ import requests
 import threading
 import random
 from datetime import datetime
-import google.generativeai as genai
+from google import genai
 from flask import Flask, render_template_string
 
 # ====================== CONFIG ======================
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
-MODEL_NAME = "gemini-1.5-flash"
+MODEL_NAME = "gemini-2.0-flash"
 STATE_FILE = "agent_state.json"
 CYCLE_SECONDS = 40
 TELEGRAM_API = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
 
-genai.configure(api_key=GEMINI_API_KEY)
-model = genai.GenerativeModel(MODEL_NAME)
+client = genai.Client(api_key=GEMINI_API_KEY)
 last_update_id = 0
 app = Flask(__name__)
 
@@ -117,12 +116,13 @@ def update_needs(state):
 # ====================== GEMINI CALL ======================
 def safe_call(prompt, max_tokens=100, temp=0.7):
     try:
-        response = model.generate_content(
-            prompt,
-            generation_config=genai.types.GenerationConfig(
-                max_output_tokens=max_tokens,
-                temperature=temp
-            )
+        response = client.models.generate_content(
+            model=MODEL_NAME,
+            contents=prompt,
+            config={
+                "max_output_tokens": max_tokens,
+                "temperature": temp
+            }
         )
         return response.text.strip() if response.text else None
     except Exception as e:
@@ -361,7 +361,7 @@ def run_flask():
     app.run(host="0.0.0.0", port=int(os.getenv("PORT", 8080)), debug=False)
 
 def main():
-    print("Agent starting (Gemini)...")
+    print("Agent starting (Gemini new SDK)...")
     threading.Thread(target=run_flask, daemon=True).start()
     state = load_state()
 
