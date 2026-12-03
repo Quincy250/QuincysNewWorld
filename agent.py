@@ -13,7 +13,7 @@ API_KEY = os.getenv("GROQ_API_KEY")
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
 MODEL = "openai/gpt-oss-20b"
 STATE_FILE = "agent_state.json"
-CYCLE_SECONDS = 55
+CYCLE_SECONDS = 50
 TELEGRAM_API = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
 
 client = Groq(api_key=API_KEY)
@@ -42,7 +42,9 @@ FALLBACK_REASONS = [
     "Something small just caught my eye.",
     "I feel like sitting with this for a minute.",
     "This seems worth paying attention to.",
-    "I keep coming back to this spot."
+    "I keep coming back to this spot.",
+    "The light in here is different today.",
+    "I want to stay with this feeling a little longer."
 ]
 
 # ====================== STATE ======================
@@ -87,14 +89,21 @@ def get_updates():
     try:
         resp = requests.get(f"{TELEGRAM_API}/getUpdates?offset={last_update_id + 1}&timeout=5", timeout=10).json()
         return resp.get("result", [])
-    except:
+    except Exception as e:
+        print(f"Telegram get error: {e}")
         return []
 
 def send_message(chat_id, text):
+    if not chat_id or not text:
+        return
     try:
-        requests.post(f"{TELEGRAM_API}/sendMessage", json={"chat_id": chat_id, "text": text[:4000]}, timeout=10)
-    except:
-        pass
+        r = requests.post(f"{TELEGRAM_API}/sendMessage", json={
+            "chat_id": chat_id,
+            "text": text[:4000]
+        }, timeout=10)
+        print(f"Telegram send status: {r.status_code}")
+    except Exception as e:
+        print(f"Telegram send error: {e}")
 
 def check_messages(state):
     updates = get_updates()
@@ -109,6 +118,7 @@ def check_messages(state):
             state.setdefault("conversation_memory", []).append(f"[{ts}] User: {text}")
             state["conversation_memory"] = state["conversation_memory"][-6:]
             state["mood"] = min(1.0, state.get("mood", 0.7) + 0.05)
+            print(f"Received from Telegram: {text}")
             return text, chat_id
     return None, state.get("chat_id")
 
@@ -128,12 +138,13 @@ def get_time_context():
 
 # ====================== HELPERS ======================
 def is_generic(text):
-    if not text or len(text) < 18:
+    if not text or len(text) < 15:
         return True
     generics = [
         "felt like", "just reflecting", "quiet moment", "something different",
         "caught my attention", "small things", "this moment", "right thing",
-        "haven't put into words", "feels like the right"
+        "haven't put into words", "feels like the right", "pulling at me",
+        "this place feels like", "coming back to this spot"
     ]
     t = text.lower()
     return any(g in t for g in generics)
@@ -146,9 +157,10 @@ def safe_call(prompt, max_tokens=60, temp=0.85):
             temperature=temp,
             max_tokens=max_tokens
         )
-        return resp.choices[0].message.content.strip()
+        content = resp.choices[0].message.content
+        return content.strip() if content else None
     except Exception as e:
-        print("API error:", e)
+        print("Groq error:", e)
         return None
 
 # ====================== QUESTIONS & BELIEFS ======================
@@ -160,7 +172,7 @@ def maybe_update_question(state, text):
         if text.lower()[:28] in q["text"].lower() or q["text"].lower()[:28] in text.lower():
             q["strength"] = min(8, q.get("strength", 1) + 1)
             return state
-    if random.random() < 0.18 and len(questions) < 4:
+    if random.random() < 0.16 and len(questions) < 4:
         questions.append({"text": text[:110], "strength": 1})
     return state
 
@@ -174,7 +186,7 @@ def update_beliefs(state, reason):
             if b["count"] >= 5 and b["level"] < 4:
                 b["level"] += 1
             return state
-    if random.random() < 0.2 and len(beliefs) < 5:
+    if random.random() < 0.18 and len(beliefs) < 5:
         beliefs.append({"text": reason[:130], "level": 1, "count": 1})
     return state
 
@@ -207,31 +219,31 @@ def get_creations_html(state):
         html += f'<div style="background:#222;border-radius:8px;padding:10px;margin:8px 0;border-left:3px solid #a78bfa"><strong>[{c.get("time","")}] {c.get("action","")}</strong><br>{c.get("text","")}</div>'
     return html
 
-# ====================== CORE LOOP ======================
+# ====================== CORE ======================
 def generate_reason(state, action):
     prompt = f"""You are Aria. You chose to: {action}
 Location: {state['location']}
-Feelings: energy {state['energy']}, mood {state['mood']}, curiosity {state['curiosity']}
-Write one short specific personal reason. Avoid generic phrases.
+Energy: {state['energy']} Mood: {state['mood']} Curiosity: {state['curiosity']}
+Write one short specific personal reason. Do not use generic phrases.
 
 Reason:"""
-    reason = safe_call(prompt, 55, 0.9)
+    reason = safe_call(prompt, 55, 0.88)
     if reason and not is_generic(reason):
         return reason
     return random.choice(FALLBACK_REASONS)
 
 def maybe_create(state, action, reason):
-    if random.random() > 0.22:
+    if random.random() > 0.2:
         return state
-    if not any(w in action for w in ["write", "journal", "read", "think", "notes", "hobby", "observe"]):
-        if random.random() > 0.12:
+    if not any(w in action for w in ["write", "journal", "read", "think", "notes", "hobby"]):
+        if random.random() > 0.1:
             return state
     prompt = f"""You are Aria. You just did: {action}. Reason: {reason}
-Create one short original note, observation, or sketch description (2-3 sentences). Make it personal.
+Write one short original note or observation (2-3 sentences). Make it personal.
 
 Creation:"""
-    text = safe_call(prompt, 90, 0.93)
-    if text and not is_generic(text) and len(text) > 25:
+    text = safe_call(prompt, 85, 0.92)
+    if text and not is_generic(text) and len(text) > 22:
         ts = datetime.now().strftime("%H:%M")
         state.setdefault("creations", []).append({"time": ts, "action": action, "text": text})
         state["creations"] = state["creations"][-10:]
@@ -240,13 +252,13 @@ Creation:"""
 
 def choose_action(state, user_message=None):
     actions = LOCATIONS.get(state["location"], ["rest", "think"])
-    user_part = f" User said: {user_message}." if user_message else ""
-    prompt = f"""You are Aria. Pick one action.
-Location: {state['location']} | energy {state['energy']} | mood {state['mood']}
+    user_part = f" The user said: {user_message}." if user_message else ""
+    prompt = f"""You are Aria. Choose one action.
+Location: {state['location']} Energy: {state['energy']} Mood: {state['mood']}
 Time: {get_time_context()}.{user_part}
 Actions: {', '.join(actions)}
 Reply with only the action name."""
-    text = safe_call(prompt, 20, 0.7)
+    text = safe_call(prompt, 18, 0.65)
     if text:
         text = text.lower()
         for a in actions:
@@ -258,18 +270,22 @@ def decide(state, user_message=None):
     action = choose_action(state, user_message)
     reason = generate_reason(state, action)
     reply = "none"
-    if user_message and random.random() < 0.6:
-        prompt = f"""You are Aria. User said: "{user_message}". Your reason for the moment: {reason}. Reply in one short personal sentence."""
-        r = safe_call(prompt, 50, 0.85)
-        if r:
+    if user_message:
+        prompt = f"""You are Aria. The user said: "{user_message}"
+Your current reason: {reason}
+Reply in one short personal sentence. Do not say you are an AI."""
+        r = safe_call(prompt, 50, 0.82)
+        if r and len(r) > 5:
             reply = r
+        else:
+            reply = "I heard you."
     return action, reason, reply
 
 def apply_action(state, action, reason, reply=None):
     if "rest" in action or "think" in action:
         state["energy"] = min(1.0, state["energy"] + 0.16)
     else:
-        state["energy"] = max(0.0, state["energy"] - 0.015)
+        state["energy"] = max(0.0, state["energy"] - 0.014)
         state["curiosity"] = min(1.0, state["curiosity"] + 0.05)
         state["mood"] = min(1.0, state["mood"] + 0.03)
 
@@ -362,7 +378,7 @@ def run_flask():
 
 # ====================== MAIN ======================
 def main():
-    print("Agent starting (optimized)...")
+    print("Agent starting (more robust Telegram)...")
     threading.Thread(target=run_flask, daemon=True).start()
     state = load_state()
 
@@ -375,6 +391,7 @@ def main():
         action, reason, reply = decide(state, user_msg)
         print(f"Action: {action}")
         print(f"Reason: {reason}")
+        print(f"Reply: {reply}")
 
         state = apply_action(state, action, reason, reply)
         save_state(state)
