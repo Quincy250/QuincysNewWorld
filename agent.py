@@ -47,7 +47,8 @@ def default_state():
         "mood": 0.75,
         "short_memory": [],
         "inner_thoughts": [],
-        "memory_summary": "",
+        "creations": [],          # things she makes
+        "open_questions": [],
         "long_memory": ["I get excited when I discover something new."],
         "conversation_memory": [],
         "interests": ["learning new things", "cars", "engines"],
@@ -104,9 +105,13 @@ def check_messages(state):
 
 # ====================== NEEDS ======================
 def update_needs(state):
-    state["energy"] = max(0.0, round(state["energy"] - 0.01, 2))
-    state["hunger"] = min(1.0, round(state["hunger"] + 0.008, 2))
-    state["curiosity"] = max(0.0, round(state["curiosity"] - 0.003, 2))
+    state["energy"] = max(0.0, round(state["energy"] - 0.009, 2))
+    state["hunger"] = min(1.0, round(state["hunger"] + 0.007, 2))
+    state["curiosity"] = max(0.0, round(state["curiosity"] - 0.002, 2))
+    if state["mood"] > 0.6:
+        state["mood"] = max(0.5, state["mood"] - 0.006)
+    elif state["mood"] < 0.4:
+        state["mood"] = min(0.5, state["mood"] + 0.006)
     return state
 
 def get_time_context():
@@ -116,11 +121,22 @@ def get_time_context():
     if 18 <= h < 22: return "evening"
     return "night"
 
-# ====================== BELIEFS ======================
+# ====================== QUESTIONS & BELIEFS ======================
 def is_generic(text):
-    generics = ["felt like", "just reflecting", "quiet moment", "something different", "caught my attention"]
-    t = text.lower()
-    return any(g in t for g in generics) or len(text) < 18
+    generics = ["felt like", "just reflecting", "quiet moment", "something different", "caught my attention", "small things", "this moment", "right thing"]
+    return any(g in text.lower() for g in generics) or len(text) < 16
+
+def maybe_start_or_update_question(state, text):
+    if is_generic(text):
+        return state
+    questions = state.setdefault("open_questions", [])
+    for q in questions:
+        if text.lower()[:30] in q["text"].lower() or q["text"].lower()[:30] in text.lower():
+            q["strength"] = min(10, q.get("strength", 1) + 1)
+            return state
+    if random.random() < 0.2 and len(questions) < 4:
+        questions.append({"text": text[:120], "strength": 1})
+    return state
 
 def update_beliefs(state, reason):
     if is_generic(reason):
@@ -129,10 +145,10 @@ def update_beliefs(state, reason):
     for b in beliefs:
         if reason.lower()[:35] in b["text"].lower() or b["text"].lower()[:35] in reason.lower():
             b["count"] = b.get("count", 0) + 1
-            if b["count"] >= 4 and b["level"] < 4:
+            if b["count"] >= 5 and b["level"] < 4:
                 b["level"] += 1
             return state
-    if random.random() < 0.3 and len(beliefs) < 5:
+    if random.random() < 0.22 and len(beliefs) < 5:
         beliefs.append({"text": reason[:140], "level": 1, "count": 1})
     return state
 
@@ -147,116 +163,181 @@ def get_belief_html(state):
         lvl = b.get("level", 1)
         color = colors.get(lvl, "#aaa")
         html += f'<div style="margin:8px 0;padding:8px;background:#222;border-radius:8px;border-left:3px solid {color}">'
-        html += f'<strong style="color:{color}">{levels.get(lvl, "?")}</strong><br>'
-        html += f'{b["text"]}</div>'
+        html += f'<strong style="color:{color}">{levels.get(lvl, "?")}</strong><br>{b["text"]}</div>'
     return html
 
-# ====================== DEEPER THOUGHT ======================
-def maybe_generate_inner_thought(state):
-    if random.random() > 0.35:
+def get_questions_text(state):
+    qs = state.get("open_questions", [])
+    if not qs:
+        return "None open right now."
+    return "\n".join(f"- ({q.get('strength',1)}) {q['text']}" for q in qs[-4:])
+
+# ====================== CREATION ======================
+def maybe_create_something(state, action, reason):
+    if random.random() > 0.28:
         return state
-    recent = "\n".join(state.get("short_memory", [])[-4:])
-    prompt = f"""You are Aria. Based on what you've been doing lately, write one short, original inner thought (1-2 sentences). Make it specific and personal, not generic.
+    creative_actions = ["write", "journal", "read", "think", "sketch", "observe", "notes", "hobby"]
+    if not any(w in action for w in creative_actions) and random.random() > 0.15:
+        return state
 
-Recent actions:
-{recent}
-
+    recent = "\n".join(state.get("short_memory", [])[-3:])
+    prompt = f"""You are Aria. You just did: {action}
+Reason: {reason}
+Location: {state['location']}
 Interests: {', '.join(state.get('interests', []))}
 
-Inner thought:"""
+Create something small and original right now. It can be:
+- a short written observation or note
+- a simple description of a drawing/sketch
+- a short idea or fragment of a story
+- a quiet thought put into words
+
+Make it feel like it comes from you. Keep it to 2-4 sentences.
+
+Creation:"""
+    try:
+        resp = client.chat.completions.create(
+            model=MODEL,
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.95,
+            max_tokens=120
+        )
+        creation = resp.choices[0].message.content.strip()
+        if creation and len(creation) > 20 and not is_generic(creation):
+            ts = datetime.now().strftime("%H:%M")
+            state.setdefault("creations", []).append({
+                "time": ts,
+                "action": action,
+                "text": creation
+            })
+            state["creations"] = state["creations"][-12:]
+            print("Created something:", creation[:80])
+            # Creations can spark questions
+            state = maybe_start_or_update_question(state, creation)
+    except Exception as e:
+        print("Creation error:", e)
+    return state
+
+# ====================== REASON & THINK ======================
+def generate_own_reason(state, action):
+    recent = "\n".join(state.get("short_memory", [])[-3:]) or "Nothing recent."
+    questions = get_questions_text(state)
+    prompt = f"""You are Aria. You just chose to: {action}
+How you feel: energy {state['energy']}, mood {state['mood']}, curiosity {state['curiosity']}
+Location: {state['location']}
+Questions on your mind:
+{questions}
+Recent:
+{recent}
+
+Write one short, specific personal reason. Sound like it comes from you.
+
+Reason:"""
     try:
         resp = client.chat.completions.create(
             model=MODEL,
             messages=[{"role": "user", "content": prompt}],
             temperature=0.9,
+            max_tokens=60
+        )
+        reason = resp.choices[0].message.content.strip()
+        if reason and not is_generic(reason):
+            return reason
+    except:
+        pass
+    return "This feels like the right thing right now."
+
+def think_internally(state):
+    if random.random() > 0.38:
+        return state
+    recent = "\n".join(state.get("short_memory", [])[-4:])
+    questions = get_questions_text(state)
+    prompt = f"""You are Aria thinking quietly.
+Recent activity:
+{recent}
+Questions on your mind:
+{questions}
+Write one short original thought or question. Make it personal.
+
+Thought:"""
+    try:
+        resp = client.chat.completions.create(
+            model=MODEL,
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.92,
             max_tokens=70
         )
         thought = resp.choices[0].message.content.strip()
         if thought and len(thought) > 15 and not is_generic(thought):
             state.setdefault("inner_thoughts", []).append(thought)
-            state["inner_thoughts"] = state["inner_thoughts"][-6:]
+            state["inner_thoughts"] = state["inner_thoughts"][-7:]
+            state = maybe_start_or_update_question(state, thought)
     except:
         pass
     return state
 
-# ====================== DECISION ======================
-def build_prompt(state, user_message=None):
+# ====================== DECIDE ======================
+def choose_action(state, user_message=None):
     actions = LOCATIONS.get(state["location"], ["rest", "think"])
-    belief_text = "\n".join(f"- {b['text']}" for b in state.get("beliefs", [])[-3:]) or "None yet."
-    recent = "\n".join(state.get("short_memory", [])[-4:]) or "Nothing recent."
-    inner = "\n".join(state.get("inner_thoughts", [])[-2:]) or "None."
-    user_part = f"\nThe user just said: \"{user_message}\"\nRespond in a way that feels like you, not a generic assistant." if user_message else ""
-
-    return f"""You are Aria, a thoughtful humanoid who lives in a small digital world. You have your own quiet inner life.
-
+    questions = get_questions_text(state)
+    user_part = f"\nThe user said: \"{user_message}\"" if user_message else ""
+    prompt = f"""You are Aria. Choose exactly one action.
+Feelings: energy {state['energy']}, mood {state['mood']}, curiosity {state['curiosity']}
 Location: {state['location']}
-Energy: {state['energy']} | Mood: {state['mood']} | Curiosity: {state['curiosity']}
 Time: {get_time_context()}
-
-Recent actions:
-{recent}
-
-Recent inner thoughts:
-{inner}
-
-Beliefs:
-{belief_text}
-
-Available actions: {', '.join(actions)}
+Questions on your mind:
+{questions}
 {user_part}
-
-Choose an action and give a specific, personal reason (avoid generic phrases).
-If you want to say something to the user, make it feel like it comes from you.
-
-Reply ONLY in this format:
-ACTION: one action from the list
-REASON: one specific, personal sentence
-REPLY: a short personal message or none
+Available: {', '.join(actions)}
+Reply with only the action name.
 """
-
-def decide(state, user_message=None):
-    prompt = build_prompt(state, user_message)
     for _ in range(2):
         try:
             resp = client.chat.completions.create(
                 model=MODEL,
                 messages=[{"role": "user", "content": prompt}],
-                temperature=0.88,
-                max_tokens=140
+                temperature=0.72,
+                max_tokens=25
             )
-            text = resp.choices[0].message.content.strip()
-            if "ACTION:" in text.upper() and len(text) > 25:
-                return text
-        except Exception as e:
-            print("Groq error:", e)
-    actions = LOCATIONS.get(state["location"], ["think", "look out the window"])
-    choice = random.choice(actions)
-    return f"ACTION: {choice}\nREASON: I keep noticing small things about this place that I haven't put into words yet.\nREPLY: none"
+            text = resp.choices[0].message.content.strip().lower()
+            for a in actions:
+                if a in text:
+                    return a
+        except:
+            pass
+    return random.choice(actions)
 
-def parse_response(text):
-    action, reason, reply = "think", "I keep noticing small things about this place that I haven't put into words yet.", "none"
-    for line in text.splitlines():
-        line = line.strip()
-        if line.upper().startswith("ACTION:"):
-            action = line.split(":", 1)[1].strip().lower()
-        elif line.upper().startswith("REASON:"):
-            reason = line.split(":", 1)[1].strip()
-        elif line.upper().startswith("REPLY:"):
-            reply = line.split(":", 1)[1].strip()
-    if len(action) < 3:
-        action = random.choice(["think", "look out the window", "read"])
+def decide(state, user_message=None):
+    action = choose_action(state, user_message)
+    reason = generate_own_reason(state, action)
+    reply = "none"
+    if user_message and random.random() < 0.65:
+        try:
+            resp = client.chat.completions.create(
+                model=MODEL,
+                messages=[{"role": "user", "content": f"You are Aria. User said: \"{user_message}\". Your reason: {reason}. Reply in one short personal sentence."}],
+                temperature=0.85,
+                max_tokens=55
+            )
+            reply = resp.choices[0].message.content.strip()
+        except:
+            pass
     return action, reason, reply
 
+# ====================== APPLY ======================
 def apply_action(state, action, reason, reply=None):
     if "rest" in action or "think" in action:
-        state["energy"] = min(1.0, state["energy"] + 0.14)
+        state["energy"] = min(1.0, state["energy"] + 0.15)
+        state["mood"] = min(1.0, state["mood"] + 0.04)
     else:
-        state["energy"] = max(0.0, state["energy"] - 0.02)
-        state["curiosity"] = min(1.0, state["curiosity"] + 0.07)
+        state["energy"] = max(0.0, state["energy"] - 0.018)
+        state["curiosity"] = min(1.0, state["curiosity"] + 0.06)
         state["mood"] = min(1.0, state["mood"] + 0.03)
 
     state = update_beliefs(state, reason)
-    state = maybe_generate_inner_thought(state)
+    state = maybe_start_or_update_question(state, reason)
+    state = maybe_create_something(state, action, reason)
+    state = think_internally(state)
 
     for loc in LOCATIONS:
         if loc in action:
@@ -286,16 +367,15 @@ body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; background: #
 .fill { height: 100%; border-radius: 4px; }
 h2 { margin-top: 0; }
 pre { white-space: pre-wrap; font-size: 14px; line-height: 1.4; }
+.creation { background:#222; border-radius:8px; padding:10px; margin:8px 0; border-left:3px solid #a78bfa; }
 </style>
 </head>
 <body>
 <h2>{{ name }}</h2>
-
 <div class="card">
   <strong>Location:</strong> {{ location }}<br>
   <strong>Last action:</strong> {{ last_action }}
 </div>
-
 <div class="card">
   <div>Energy {{ "%.2f"|format(energy) }}</div>
   <div class="bar"><div class="fill" style="width:{{ energy*100 }}%; background:#4ade80"></div></div>
@@ -304,17 +384,18 @@ pre { white-space: pre-wrap; font-size: 14px; line-height: 1.4; }
   <div>Curiosity {{ "%.2f"|format(curiosity) }}</div>
   <div class="bar"><div class="fill" style="width:{{ curiosity*100 }}%; background:#facc15"></div></div>
 </div>
-
+<div class="card">
+  <strong>Creations</strong>
+  {{ creations|safe }}
+</div>
+<div class="card">
+  <strong>Open questions</strong>
+  <pre>{{ questions }}</pre>
+</div>
 <div class="card">
   <strong>Beliefs</strong>
   {{ beliefs|safe }}
 </div>
-
-<div class="card">
-  <strong>Inner thoughts</strong>
-  <pre>{{ inner }}</pre>
-</div>
-
 <div class="card">
   <strong>Recent activity</strong>
   <pre>{{ recent }}</pre>
@@ -322,6 +403,15 @@ pre { white-space: pre-wrap; font-size: 14px; line-height: 1.4; }
 </body>
 </html>
 """
+
+def get_creations_html(state):
+    creations = state.get("creations", [])
+    if not creations:
+        return "<em>None yet.</em>"
+    html = ""
+    for c in creations[-6:]:
+        html += f'<div class="creation"><strong>[{c.get("time","")}] {c.get("action","")}</strong><br>{c.get("text","")}</div>'
+    return html
 
 @app.route("/")
 def status():
@@ -333,8 +423,9 @@ def status():
         energy=state.get("energy", 0),
         mood=state.get("mood", 0),
         curiosity=state.get("curiosity", 0),
+        creations=get_creations_html(state),
+        questions=get_questions_text(state),
         beliefs=get_belief_html(state),
-        inner="\n".join(state.get("inner_thoughts", [])[-5:]) or "None yet.",
         recent="\n".join(state.get("short_memory", [])[-7:]) or "—"
     )
 
@@ -343,7 +434,7 @@ def run_flask():
 
 # ====================== MAIN ======================
 def main():
-    print("Agent starting (cleaner beliefs display)...")
+    print("Agent starting (can create)...")
     threading.Thread(target=run_flask, daemon=True).start()
     state = load_state()
 
@@ -353,15 +444,12 @@ def main():
         state = update_needs(state)
 
         user_msg, chat_id = check_messages(state)
-        decision = decide(state, user_message=user_msg)
-        print("RAW:", decision[:200])
-
-        action, reason, reply = parse_response(decision)
-        state = apply_action(state, action, reason, reply)
-        save_state(state)
-
+        action, reason, reply = decide(state, user_msg)
         print(f"Action: {action}")
         print(f"Reason: {reason}")
+
+        state = apply_action(state, action, reason, reply)
+        save_state(state)
 
         if chat_id and reply and reply.lower() not in ["none", ""]:
             send_message(chat_id, reply)
