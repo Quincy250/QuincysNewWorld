@@ -199,16 +199,15 @@ def evolve_personality(state, action):
     if any(w in action for w in ["people", "watch", "look", "observe", "sky"]):
         counts["observing"] = counts.get("observing", 0) + 1
 
-    # Evolve interests based on repeated actions
     if counts.get("engines", 0) >= 5 and "how engines work" not in interests:
         interests.append("how engines work")
-        state["long_memory"].append("I've become especially curious about how engines work.")
+        if "I've become especially curious about how engines work." not in state["long_memory"]:
+            state["long_memory"].append("I've become especially curious about how engines work.")
     if counts.get("cars", 0) >= 6 and "cars" not in interests:
         interests.append("cars")
     if counts.get("learning", 0) >= 8 and "deep learning" not in interests:
         interests.append("deep learning")
 
-    # Keep interests list reasonable
     state["interests"] = interests[-8:]
     state["long_memory"] = state["long_memory"][-10:]
     return state
@@ -264,7 +263,7 @@ Available actions:
 
 If your energy is low, prefer resting. If your curiosity is high, lean into exploring and learning.
 
-Reply in EXACTLY this format:
+Reply in EXACTLY this format (no extra text before or after):
 
 ACTION: one of the available actions
 REASON: one short natural sentence
@@ -278,26 +277,38 @@ def decide(state, user_message=None):
         response = client.chat.completions.create(
             model=MODEL,
             messages=[{"role": "user", "content": prompt}],
-            temperature=0.88,
-            max_tokens=220
+            temperature=0.85,
+            max_tokens=200
         )
         return response.choices[0].message.content.strip()
     except Exception as e:
         print(f"Groq error: {e}")
-        return "ACTION: rest\nREASON: I need to recharge for a moment.\nREPLY: none"
+        return "ACTION: rest\nREASON: I need a quiet moment.\nREPLY: none"
 
 def parse_response(text):
     action = "rest"
-    reason = "just resting"
+    reason = "just taking a moment"
     reply = "none"
-    for line in text.splitlines():
+    
+    lines = text.splitlines()
+    for line in lines:
         line = line.strip()
-        if line.upper().startswith("ACTION:"):
+        if not line:
+            continue
+        upper = line.upper()
+        if upper.startswith("ACTION:"):
             action = line.split(":", 1)[1].strip().lower()
-        elif line.upper().startswith("REASON:"):
+        elif upper.startswith("REASON:"):
             reason = line.split(":", 1)[1].strip()
-        elif line.upper().startswith("REPLY:"):
+        elif upper.startswith("REPLY:"):
             reply = line.split(":", 1)[1].strip()
+    
+    # Clean up incomplete actions
+    if len(action) < 3 or action in ["go to the", "go to", "the"]:
+        action = "rest"
+        if "just" not in reason.lower():
+            reason = "just taking a moment"
+    
     return action, reason, reply
 
 def apply_action(state, action, reason, reply=None):
@@ -324,7 +335,6 @@ def apply_action(state, action, reason, reply=None):
                 hobby["progress"] += 1
                 break
 
-    # Personality evolution
     state = evolve_personality(state, action)
 
     if "park" in action:
@@ -353,7 +363,11 @@ def apply_action(state, action, reason, reply=None):
         state["location"] = "house"
 
     timestamp = datetime.now().strftime("%H:%M")
-    state["short_memory"].append(f"[{timestamp}] {action} — {reason}")
+    # Only save meaningful entries
+    if reason and "just taking a moment" not in reason.lower() and len(action) > 3:
+        state["short_memory"].append(f"[{timestamp}] {action} — {reason}")
+    else:
+        state["short_memory"].append(f"[{timestamp}] {action}")
     state["short_memory"] = state["short_memory"][-14:]
 
     if reply and reply.lower() not in ["none", "", "n/a"]:
@@ -361,7 +375,7 @@ def apply_action(state, action, reason, reply=None):
         state["conversation_memory"] = state["conversation_memory"][-8:]
 
     if any(w in action for w in ["read", "write", "browse", "people", "sky", "explore", "notes", "research", "car", "engine"]) and len(state["long_memory"]) < 10:
-        if reason and reason not in state["long_memory"]:
+        if reason and reason not in state["long_memory"] and len(reason) > 10:
             state["long_memory"].append(reason)
 
     state["last_action"] = action
@@ -395,13 +409,13 @@ HTML_TEMPLATE = """
         <strong>Last action:</strong> {{ last_action }}
     </div>
     <div class="card">
-        <div>Energy: {{ energy }}</div>
+        <div>Energy: {{ "%.2f"|format(energy) }}</div>
         <div class="bar"><div class="fill energy" style="width: {{ energy * 100 }}%"></div></div>
-        <div>Mood: {{ mood }}</div>
+        <div>Mood: {{ "%.2f"|format(mood) }}</div>
         <div class="bar"><div class="fill mood" style="width: {{ mood * 100 }}%"></div></div>
-        <div>Curiosity: {{ curiosity }}</div>
+        <div>Curiosity: {{ "%.2f"|format(curiosity) }}</div>
         <div class="bar"><div class="fill curiosity" style="width: {{ curiosity * 100 }}%"></div></div>
-        <div>Hunger: {{ hunger }}</div>
+        <div>Hunger: {{ "%.2f"|format(hunger) }}</div>
         <div class="bar"><div class="fill hunger" style="width: {{ hunger * 100 }}%"></div></div>
     </div>
     <div class="card">
@@ -424,7 +438,15 @@ HTML_TEMPLATE = """
 def status():
     state = load_state()
     hobbies = "\n".join(f"- {h['name']} ({h['progress']}/10)" for h in state.get("hobbies", []))
-    recent = "\n".join(state.get("short_memory", [])[-8:])
+    # Filter recent thoughts for cleaner display
+    raw_recent = state.get("short_memory", [])[-10:]
+    clean_recent = []
+    for entry in raw_recent:
+        if "just taking a moment" not in entry.lower() and "just resting" not in entry.lower():
+            clean_recent.append(entry)
+        elif "—" not in entry:
+            clean_recent.append(entry)
+    recent = "\n".join(clean_recent[-6:]) or "Nothing notable yet."
     interests = "\n".join(f"- {i}" for i in state.get("interests", []))
     return render_template_string(
         HTML_TEMPLATE,
@@ -446,7 +468,7 @@ def run_flask():
 
 # ====================== MAIN LOOP ======================
 def main():
-    print("Humanoid agent starting (personality evolution)...")
+    print("Humanoid agent starting (improved parsing + cleaner thoughts)...")
     threading.Thread(target=run_flask, daemon=True).start()
     state = load_state()
 
@@ -471,7 +493,7 @@ def main():
         print(f"Reason       : {reason}")
         print(f"Location     : {state['location']}")
         print(f"Interests    : {', '.join(state.get('interests', []))}")
-        print(f"Energy       : {state['energy']} | Mood: {state['mood']} | Curiosity: {state['curiosity']}")
+        print(f"Energy       : {state['energy']:.2f} | Mood: {state['mood']:.2f} | Curiosity: {state['curiosity']:.2f}")
 
         if chat_id and reply.lower() not in ["none", "", "n/a"]:
             send_message(chat_id, reply)
