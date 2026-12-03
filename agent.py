@@ -4,13 +4,14 @@ import json
 import requests
 from datetime import datetime
 from groq import Groq
+from duckduckgo_search import DDGS
 
 # ====================== CONFIG ======================
 API_KEY = os.getenv("GROQ_API_KEY")
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
 MODEL = "qwen/qwen3.8-27b"
 STATE_FILE = "agent_state.json"
-CYCLE_SECONDS = 45
+CYCLE_SECONDS = 50
 TELEGRAM_API = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
 
 client = Groq(api_key=API_KEY)
@@ -20,8 +21,8 @@ last_update_id = 0
 LOCATIONS = {
     "house": [
         "rest", "think", "look out the window", "read", "write in journal",
-        "work on a hobby", "listen to music", "go to the park", "go to the cafe",
-        "go to the library", "go to the town square", "go to the garden", "go to the garage"
+        "work on a hobby", "listen to music", "search the internet", "go to the park",
+        "go to the cafe", "go to the library", "go to the town square", "go to the garden", "go to the garage"
     ],
     "park": [
         "walk around", "sit on a bench", "people watch", "look at the sky",
@@ -30,13 +31,13 @@ LOCATIONS = {
     ],
     "cafe": [
         "order a drink", "sit quietly", "people watch", "write in journal",
-        "chat with someone nearby", "look out the window", "go to the park",
-        "go to the library", "go to the bookstore", "go home"
+        "chat with someone nearby", "look out the window", "search the internet",
+        "go to the park", "go to the library", "go to the bookstore", "go home"
     ],
     "library": [
         "browse books", "read quietly", "sit by the window", "take notes",
         "research something", "research how cars work", "research engines",
-        "explore a new section", "go to the park", "go to the cafe", "go to the bookstore", "go home"
+        "search the internet", "explore a new section", "go to the park", "go to the cafe", "go to the bookstore", "go home"
     ],
     "town square": [
         "walk around", "people watch", "sit on a bench", "look at the fountain",
@@ -62,7 +63,7 @@ LOCATIONS = {
     ],
     "garage": [
         "look at the cars", "examine an engine", "research how the engine works",
-        "sit and think", "clean something", "look at tools", "go to the street", "go home"
+        "search the internet", "sit and think", "clean something", "look at tools", "go to the street", "go home"
     ],
     "car show": [
         "walk around and look at cars", "examine a car up close", "talk to someone about cars",
@@ -96,6 +97,7 @@ def default_state():
             {"name": "writing down thoughts and observations", "progress": 0},
             {"name": "learning about cars and engines", "progress": 0}
         ],
+        "last_search": "",
         "last_action": "woke up",
         "day": 1,
         "chat_id": None
@@ -113,6 +115,21 @@ def load_state():
 def save_state(state):
     with open(STATE_FILE, "w") as f:
         json.dump(state, f, indent=2)
+
+# ====================== SEARCH ======================
+def search_internet(query):
+    try:
+        with DDGS() as ddgs:
+            results = list(ddgs.text(query, max_results=3))
+            if not results:
+                return "No results found."
+            summary = ""
+            for i, r in enumerate(results, 1):
+                summary += f"{i}. {r.get('title', '')}\n{r.get('body', '')[:200]}...\n\n"
+            return summary.strip()
+    except Exception as e:
+        print(f"Search error: {e}")
+        return "Search failed."
 
 # ====================== TELEGRAM ======================
 def get_updates():
@@ -191,14 +208,19 @@ def build_prompt(state, user_message=None):
     hobbies_text = "\n".join(f"- {h['name']} (progress: {h['progress']})" for h in state.get("hobbies", []))
     time_of_day = get_time_context()
     emotional_tone = get_emotional_tone(state)
+    last_search = state.get("last_search", "")
 
     user_part = ""
     if user_message:
         user_part = f"\nThe user just messaged you: \"{user_message}\"\nReply according to your current emotional state."
 
+    search_part = ""
+    if last_search:
+        search_part = f"\nRecent internet search results:\n{last_search}\n"
+
     prompt = f"""You are Aria, a curious, passionate, and energetic humanoid living in a small digital world.
 You get genuinely excited about ideas and discoveries. You have a strong interest in cars and how engines work.
-You can freely research these topics whenever you feel curious.
+You can search the internet whenever you want to learn more.
 
 It is currently {time_of_day}.
 
@@ -226,12 +248,13 @@ Recent events:
 
 Recent conversation:
 {conv_mem}
-
+{search_part}
 Available actions:
 {', '.join(actions)}
 {user_part}
 
-If your energy is low, prefer resting. If your curiosity is high, feel free to research how cars and engines work.
+If you want to search the internet, choose the action "search the internet" and put the search query after it like this:
+ACTION: search the internet about how car engines work
 
 Reply in EXACTLY this format:
 
@@ -248,7 +271,7 @@ def decide(state, user_message=None):
             model=MODEL,
             messages=[{"role": "user", "content": prompt}],
             temperature=0.9,
-            max_tokens=250
+            max_tokens=280
         )
         return response.choices[0].message.content.strip()
     except Exception as e:
@@ -270,6 +293,17 @@ def parse_response(text):
     return action, reason, reply
 
 def apply_action(state, action, reason, reply=None):
+    # Handle internet search
+    if "search the internet" in action:
+        query = action.replace("search the internet", "").replace("about", "").strip()
+        if not query:
+            query = "how car engines work"
+        print(f"Searching the internet for: {query}")
+        results = search_internet(query)
+        state["last_search"] = results
+        reason = f"I searched the internet for '{query}'"
+        action = "search the internet"
+
     # Effects
     if any(w in action for w in ["rest", "think", "write", "music", "sketch"]):
         state["energy"] = min(1.0, state["energy"] + 0.18)
@@ -277,13 +311,13 @@ def apply_action(state, action, reason, reply=None):
     elif any(w in action for w in ["drink", "order"]):
         state["hunger"] = max(0.0, state["hunger"] - 0.26)
         state["mood"] = min(1.0, state["mood"] + 0.08)
-    elif any(w in action for w in ["walk", "look", "sit", "people", "read", "browse", "sky", "explore", "chat", "notes", "research", "hobby", "car", "engine", "garage", "street"]):
+    elif any(w in action for w in ["walk", "look", "sit", "people", "read", "browse", "sky", "explore", "chat", "notes", "research", "hobby", "car", "engine", "garage", "street", "search"]):
         state["curiosity"] = min(1.0, state["curiosity"] + 0.15)
         state["energy"] = max(0.0, state["energy"] - 0.04)
         state["mood"] = min(1.0, state["mood"] + 0.06)
 
-    # Hobby progress — prioritize car/engine research
-    if any(w in action for w in ["research", "engine", "car", "books about cars", "books about engines"]):
+    # Hobby progress
+    if any(w in action for w in ["research", "engine", "car", "search", "books about cars", "books about engines"]):
         for hobby in state.get("hobbies", []):
             if "car" in hobby["name"].lower() or "engine" in hobby["name"].lower():
                 if hobby["progress"] < 10:
@@ -330,7 +364,7 @@ def apply_action(state, action, reason, reply=None):
         state.setdefault("conversation_memory", []).append(f"[{timestamp}] Aria: {reply}")
         state["conversation_memory"] = state["conversation_memory"][-12:]
 
-    if any(w in action for w in ["read", "write", "browse", "people", "sky", "explore", "notes", "research", "car", "engine"]) and len(state["long_memory"]) < 12:
+    if any(w in action for w in ["read", "write", "browse", "people", "sky", "explore", "notes", "research", "car", "engine", "search"]) and len(state["long_memory"]) < 12:
         if reason and reason not in state["long_memory"]:
             state["long_memory"].append(reason)
 
@@ -339,7 +373,7 @@ def apply_action(state, action, reason, reply=None):
 
 # ====================== MAIN LOOP ======================
 def main():
-    print("Humanoid agent starting (car research)...")
+    print("Humanoid agent starting (with internet search)...")
     state = load_state()
 
     while True:
