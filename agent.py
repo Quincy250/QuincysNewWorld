@@ -39,6 +39,7 @@ def default_state():
             "I like learning new things, even small ones.",
             "I sometimes feel curious about what other people are doing."
         ],
+        "interests": ["reading", "observing people", "writing small thoughts"],
         "last_action": "woke up",
         "day": 1,
         "chat_id": None
@@ -99,11 +100,24 @@ def update_needs(state):
         state[k] = round(max(0.0, min(1.0, state[k])), 2)
     return state
 
+def get_time_context():
+    hour = datetime.now().hour
+    if 5 <= hour < 11:
+        return "morning"
+    elif 11 <= hour < 17:
+        return "afternoon"
+    elif 17 <= hour < 22:
+        return "evening"
+    else:
+        return "night"
+
 # ====================== PROMPT ======================
 def build_prompt(state, user_message=None):
     actions = LOCATIONS.get(state["location"], ["rest", "think"])
     short_mem = "\n".join(state["short_memory"][-10:]) or "Nothing recent."
     long_mem = "\n".join(f"- {m}" for m in state["long_memory"][-6:])
+    interests = ", ".join(state.get("interests", []))
+    time_of_day = get_time_context()
 
     user_part = ""
     if user_message:
@@ -112,6 +126,10 @@ def build_prompt(state, user_message=None):
     prompt = f"""You are Aria, a calm and thoughtful humanoid living in a small digital world.
 You are curious, a little introspective, and you like observing things around you.
 You form your own small interests and remember what matters to you.
+
+It is currently {time_of_day}.
+
+Your current interests: {interests}
 
 Current status:
 - Location: {state['location']}
@@ -195,7 +213,7 @@ def apply_action(state, action, reason):
     state["short_memory"].append(f"[{timestamp}] {action} — {reason}")
     state["short_memory"] = state["short_memory"][-18:]
 
-    # Occasionally promote interesting actions to long-term memory
+    # Promote interesting moments to long-term memory
     if any(w in action for w in ["read", "write", "browse", "people", "sky"]) and len(state["long_memory"]) < 12:
         if reason and reason not in state["long_memory"]:
             state["long_memory"].append(reason)
@@ -205,7 +223,7 @@ def apply_action(state, action, reason):
 
 # ====================== MAIN LOOP ======================
 def main():
-    print("Humanoid agent starting (upgraded)...")
+    print("Humanoid agent starting (full upgrade)...")
     state = load_state()
 
     while True:
