@@ -5,7 +5,7 @@ import requests
 import threading
 from datetime import datetime
 from groq import Groq
-from duckduckgo_search import DDGS
+from ddgs import DDGS
 from flask import Flask, render_template_string
 
 # ====================== CONFIG ======================
