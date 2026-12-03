@@ -1,4 +1,3 @@
-groq
+google-genai
 requests
 flask
-google-generativeai
