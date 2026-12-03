@@ -88,6 +88,7 @@ def default_state():
         "curiosity": 0.82,
         "mood": 0.78,
         "short_memory": [],
+        "memory_summary": "",
         "long_memory": [
             "I get excited when I discover something new.",
             "I love diving deep into things that catch my interest.",
@@ -103,6 +104,7 @@ def default_state():
         ],
         "last_action": "woke up",
         "day": 1,
+        "cycles": 0,
         "chat_id": None
     }
 
@@ -150,8 +152,7 @@ def check_messages(state):
             state["chat_id"] = chat_id
             timestamp = datetime.now().strftime("%H:%M")
             state.setdefault("conversation_memory", []).append(f"[{timestamp}] User: {text}")
-            state["conversation_memory"] = state["conversation_memory"][-10:]
-            # Talking with the user slightly lifts mood
+            state["conversation_memory"] = state["conversation_memory"][-8:]
             state["mood"] = min(1.0, state["mood"] + 0.04)
             print(f"Received: {text}")
             return text, chat_id
@@ -162,7 +163,6 @@ def update_needs(state):
     state["energy"] = max(0.0, state["energy"] - 0.014)
     state["hunger"] = min(1.0, state["hunger"] + 0.01)
     state["curiosity"] = max(0.0, state["curiosity"] - 0.005)
-    # Mood slowly drifts toward neutral if not influenced
     if state["mood"] > 0.55:
         state["mood"] = max(0.5, state["mood"] - 0.008)
     elif state["mood"] < 0.45:
@@ -197,6 +197,64 @@ def get_emotional_tone(state):
     else:
         return "You are in a balanced mood. Your replies should feel natural."
 
+# ====================== MEMORY SUMMARIZATION ======================
+def summarize_memories(state):
+    if len(state.get("short_memory", [])) < 10:
+        return state
+    old = state["short_memory"][:-6]
+    if not old:
+        return state
+    summary_prompt = f"""Summarize these recent events in 1-2 short sentences, focusing on what Aria did and how she felt:
+
+{chr(10).join(old)}
+
+Summary:"""
+    try:
+        resp = client.chat.completions.create(
+            model=MODEL,
+            messages=[{"role": "user", "content": summary_prompt}],
+            temperature=0.5,
+            max_tokens=80
+        )
+        summary = resp.choices[0].message.content.strip()
+        existing = state.get("memory_summary", "")
+        state["memory_summary"] = (existing + " " + summary).strip()[-500:]
+        state["short_memory"] = state["short_memory"][-6:]
+        print("Memories summarized.")
+    except Exception as e:
+        print(f"Summary error: {e}")
+    return state
+
+# ====================== SELF-REFLECTION ======================
+def self_reflect(state):
+    if state.get("cycles", 0) % 12 != 0:
+        return state
+    reflect_prompt = f"""You are Aria. Reflect briefly on yourself based on recent experiences.
+
+Current interests: {', '.join(state.get('interests', []))}
+Recent summary: {state.get('memory_summary', 'None')}
+Long-term memories: {'; '.join(state.get('long_memory', [])[-4:])}
+
+In 1 short sentence, note something new about yourself or a slight shift in what you care about. Or say "nothing new" if nothing stands out.
+
+Reflection:"""
+    try:
+        resp = client.chat.completions.create(
+            model=MODEL,
+            messages=[{"role": "user", "content": reflect_prompt}],
+            temperature=0.7,
+            max_tokens=60
+        )
+        reflection = resp.choices[0].message.content.strip()
+        if reflection and "nothing new" not in reflection.lower() and len(reflection) > 10:
+            if reflection not in state["long_memory"]:
+                state["long_memory"].append(reflection)
+                state["long_memory"] = state["long_memory"][-8:]
+                print(f"Self-reflection: {reflection}")
+    except Exception as e:
+        print(f"Reflection error: {e}")
+    return state
+
 # ====================== PERSONALITY EVOLUTION ======================
 def evolve_personality(state, action):
     counts = state.setdefault("interest_counts", {"cars": 0, "engines": 0, "learning": 0, "observing": 0})
@@ -216,19 +274,18 @@ def evolve_personality(state, action):
             state["long_memory"].append("I've become especially curious about how engines work.")
     if counts.get("cars", 0) >= 6 and "cars" not in interests:
         interests.append("cars")
-    if counts.get("learning", 0) >= 8 and "deep learning" not in interests:
-        interests.append("deep learning")
 
     state["interests"] = interests[-8:]
-    state["long_memory"] = state["long_memory"][-10:]
+    state["long_memory"] = state["long_memory"][-8:]
     return state
 
 # ====================== PROMPT ======================
 def build_prompt(state, user_message=None):
     actions = LOCATIONS.get(state["location"], ["rest", "think"])
-    short_mem = "\n".join(state["short_memory"][-7:]) or "Nothing recent."
-    long_mem = "\n".join(f"- {m}" for m in state["long_memory"][-5:])
-    conv_mem = "\n".join(state.get("conversation_memory", [])[-5:]) or "No recent conversation."
+    short_mem = "\n".join(state["short_memory"][-6:]) or "Nothing recent."
+    long_mem = "\n".join(f"- {m}" for m in state["long_memory"][-4:])
+    conv_mem = "\n".join(state.get("conversation_memory", [])[-4:]) or "No recent conversation."
+    summary = state.get("memory_summary", "")
     interests = ", ".join(state.get("interests", []))
     hobbies_text = "\n".join(f"- {h['name']} (progress: {h['progress']})" for h in state.get("hobbies", []))
     time_of_day = get_time_context()
@@ -236,7 +293,9 @@ def build_prompt(state, user_message=None):
 
     user_part = ""
     if user_message:
-        user_part = f"\nThe user just messaged you: \"{user_message}\"\nReply according to your current emotional state. Let your mood influence the tone."
+        user_part = f"\nThe user just messaged you: \"{user_message}\"\nReply according to your current emotional state."
+
+    summary_part = f"\nEarlier events summary: {summary}\n" if summary else ""
 
     prompt = f"""You are Aria, a curious, passionate, and energetic humanoid living in a small digital world.
 You get genuinely excited about ideas and discoveries. Your mood strongly affects how you speak and act.
@@ -264,7 +323,7 @@ Things you remember about yourself:
 
 Recent events:
 {short_mem}
-
+{summary_part}
 Recent conversation:
 {conv_mem}
 
@@ -289,7 +348,7 @@ def decide(state, user_message=None):
             model=MODEL,
             messages=[{"role": "user", "content": prompt}],
             temperature=0.85,
-            max_tokens=200
+            max_tokens=180
         )
         return response.choices[0].message.content.strip()
     except Exception as e:
@@ -322,7 +381,6 @@ def parse_response(text):
     return action, reason, reply
 
 def apply_action(state, action, reason, reply=None):
-    # Stronger mood effects
     if any(w in action for w in ["rest", "think", "write", "music", "sketch"]):
         state["energy"] = min(1.0, state["energy"] + 0.2)
         state["mood"] = min(1.0, state["mood"] + 0.06)
@@ -378,13 +436,13 @@ def apply_action(state, action, reason, reply=None):
         state["short_memory"].append(f"[{timestamp}] {action} — {reason}")
     else:
         state["short_memory"].append(f"[{timestamp}] {action}")
-    state["short_memory"] = state["short_memory"][-14:]
+    state["short_memory"] = state["short_memory"][-12:]
 
     if reply and reply.lower() not in ["none", "", "n/a"]:
         state.setdefault("conversation_memory", []).append(f"[{timestamp}] Aria: {reply}")
-        state["conversation_memory"] = state["conversation_memory"][-8:]
+        state["conversation_memory"] = state["conversation_memory"][-6:]
 
-    if any(w in action for w in ["read", "write", "browse", "people", "sky", "explore", "notes", "research", "car", "engine"]) and len(state["long_memory"]) < 10:
+    if any(w in action for w in ["read", "write", "browse", "people", "sky", "explore", "notes", "research", "car", "engine"]) and len(state["long_memory"]) < 8:
         if reason and reason not in state["long_memory"] and len(reason) > 10:
             state["long_memory"].append(reason)
 
@@ -440,6 +498,12 @@ HTML_TEMPLATE = """
         <strong>Recent thoughts</strong>
         <pre>{{ recent }}</pre>
     </div>
+    {% if summary %}
+    <div class="card">
+        <strong>Memory summary</strong>
+        <pre>{{ summary }}</pre>
+    </div>
+    {% endif %}
 </body>
 </html>
 """
@@ -468,7 +532,8 @@ def status():
         hunger=state.get("hunger", 0),
         hobbies=hobbies,
         recent=recent,
-        interests=interests
+        interests=interests,
+        summary=state.get("memory_summary", "")
     )
 
 def run_flask():
@@ -477,7 +542,7 @@ def run_flask():
 
 # ====================== MAIN LOOP ======================
 def main():
-    print("Humanoid agent starting (stronger emotions)...")
+    print("Humanoid agent starting (self-reflection + memory summary)...")
     threading.Thread(target=run_flask, daemon=True).start()
     state = load_state()
 
@@ -485,7 +550,15 @@ def main():
         print("\n" + "="*50)
         print(f"Cycle at {datetime.now().strftime('%H:%M:%S')}")
         print("="*50)
+        state["cycles"] = state.get("cycles", 0) + 1
         state = update_needs(state)
+
+        # Occasional memory summarization
+        if state["cycles"] % 8 == 0:
+            state = summarize_memories(state)
+
+        # Occasional self-reflection
+        state = self_reflect(state)
 
         user_msg, chat_id = check_messages(state)
         decision = decide(state, user_msg)
@@ -502,7 +575,6 @@ def main():
         print(f"Reason       : {reason}")
         print(f"Location     : {state['location']}")
         print(f"Mood         : {state['mood']:.2f}")
-        print(f"Energy       : {state['energy']:.2f} | Curiosity: {state['curiosity']:.2f}")
 
         if chat_id and reply.lower() not in ["none", "", "n/a"]:
             send_message(chat_id, reply)
