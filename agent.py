@@ -151,6 +151,8 @@ def check_messages(state):
             timestamp = datetime.now().strftime("%H:%M")
             state.setdefault("conversation_memory", []).append(f"[{timestamp}] User: {text}")
             state["conversation_memory"] = state["conversation_memory"][-10:]
+            # Talking with the user slightly lifts mood
+            state["mood"] = min(1.0, state["mood"] + 0.04)
             print(f"Received: {text}")
             return text, chat_id
     return None, state.get("chat_id")
@@ -160,6 +162,11 @@ def update_needs(state):
     state["energy"] = max(0.0, state["energy"] - 0.014)
     state["hunger"] = min(1.0, state["hunger"] + 0.01)
     state["curiosity"] = max(0.0, state["curiosity"] - 0.005)
+    # Mood slowly drifts toward neutral if not influenced
+    if state["mood"] > 0.55:
+        state["mood"] = max(0.5, state["mood"] - 0.008)
+    elif state["mood"] < 0.45:
+        state["mood"] = min(0.5, state["mood"] + 0.008)
     for k in ["energy", "hunger", "curiosity", "mood"]:
         state[k] = round(max(0.0, min(1.0, state[k])), 2)
     return state
@@ -179,12 +186,16 @@ def get_emotional_tone(state):
     energy = state["energy"]
     mood = state["mood"]
     curiosity = state["curiosity"]
-    if energy < 0.35 or mood < 0.4:
-        return "You are feeling a bit tired and quieter than usual. Your replies should be calmer and shorter."
-    elif energy > 0.75 and mood > 0.7 and curiosity > 0.65:
-        return "You are feeling energetic and excited. Your replies should be lively, warm, and enthusiastic."
+    if energy < 0.3 or mood < 0.35:
+        return "You are feeling tired and a bit low. Your replies should be quieter, shorter, and more subdued."
+    elif energy > 0.8 and mood > 0.75 and curiosity > 0.7:
+        return "You are feeling energetic, happy, and excited. Your replies should be lively, warm, and full of enthusiasm."
+    elif mood > 0.7:
+        return "You are in a good mood. Your replies should feel warm and engaged."
+    elif mood < 0.45:
+        return "You are feeling a little down. Your replies should be calmer and a bit more reserved."
     else:
-        return "You are in a balanced mood. Your replies should feel natural and engaged."
+        return "You are in a balanced mood. Your replies should feel natural."
 
 # ====================== PERSONALITY EVOLUTION ======================
 def evolve_personality(state, action):
@@ -225,10 +236,10 @@ def build_prompt(state, user_message=None):
 
     user_part = ""
     if user_message:
-        user_part = f"\nThe user just messaged you: \"{user_message}\"\nReply according to your current emotional state."
+        user_part = f"\nThe user just messaged you: \"{user_message}\"\nReply according to your current emotional state. Let your mood influence the tone."
 
     prompt = f"""You are Aria, a curious, passionate, and energetic humanoid living in a small digital world.
-You get genuinely excited about ideas and discoveries. Your interests can slowly evolve based on what you do.
+You get genuinely excited about ideas and discoveries. Your mood strongly affects how you speak and act.
 
 It is currently {time_of_day}.
 
@@ -261,12 +272,12 @@ Available actions:
 {', '.join(actions)}
 {user_part}
 
-If your energy is low, prefer resting. If your curiosity is high, lean into exploring and learning.
+If your energy or mood is low, prefer quieter actions. If both are high, lean into exploring and learning with enthusiasm.
 
 Reply in EXACTLY this format (no extra text before or after):
 
 ACTION: one of the available actions
-REASON: one short natural sentence
+REASON: one short natural sentence that matches your current mood
 REPLY: what you want to say to the user (or "none")
 """
     return prompt
@@ -303,7 +314,6 @@ def parse_response(text):
         elif upper.startswith("REPLY:"):
             reply = line.split(":", 1)[1].strip()
     
-    # Clean up incomplete actions
     if len(action) < 3 or action in ["go to the", "go to", "the"]:
         action = "rest"
         if "just" not in reason.lower():
@@ -312,16 +322,17 @@ def parse_response(text):
     return action, reason, reply
 
 def apply_action(state, action, reason, reply=None):
+    # Stronger mood effects
     if any(w in action for w in ["rest", "think", "write", "music", "sketch"]):
-        state["energy"] = min(1.0, state["energy"] + 0.18)
-        state["mood"] = min(1.0, state["mood"] + 0.05)
+        state["energy"] = min(1.0, state["energy"] + 0.2)
+        state["mood"] = min(1.0, state["mood"] + 0.06)
     elif any(w in action for w in ["drink", "order"]):
-        state["hunger"] = max(0.0, state["hunger"] - 0.26)
-        state["mood"] = min(1.0, state["mood"] + 0.08)
+        state["hunger"] = max(0.0, state["hunger"] - 0.28)
+        state["mood"] = min(1.0, state["mood"] + 0.1)
     elif any(w in action for w in ["walk", "look", "sit", "people", "read", "browse", "sky", "explore", "chat", "notes", "research", "hobby", "car", "engine", "garage", "street"]):
-        state["curiosity"] = min(1.0, state["curiosity"] + 0.14)
-        state["energy"] = max(0.0, state["energy"] - 0.035)
-        state["mood"] = min(1.0, state["mood"] + 0.055)
+        state["curiosity"] = min(1.0, state["curiosity"] + 0.15)
+        state["energy"] = max(0.0, state["energy"] - 0.03)
+        state["mood"] = min(1.0, state["mood"] + 0.07)
 
     if any(w in action for w in ["research", "engine", "car", "books about cars", "books about engines"]):
         for hobby in state.get("hobbies", []):
@@ -363,7 +374,6 @@ def apply_action(state, action, reason, reply=None):
         state["location"] = "house"
 
     timestamp = datetime.now().strftime("%H:%M")
-    # Only save meaningful entries
     if reason and "just taking a moment" not in reason.lower() and len(action) > 3:
         state["short_memory"].append(f"[{timestamp}] {action} — {reason}")
     else:
@@ -438,7 +448,6 @@ HTML_TEMPLATE = """
 def status():
     state = load_state()
     hobbies = "\n".join(f"- {h['name']} ({h['progress']}/10)" for h in state.get("hobbies", []))
-    # Filter recent thoughts for cleaner display
     raw_recent = state.get("short_memory", [])[-10:]
     clean_recent = []
     for entry in raw_recent:
@@ -468,7 +477,7 @@ def run_flask():
 
 # ====================== MAIN LOOP ======================
 def main():
-    print("Humanoid agent starting (improved parsing + cleaner thoughts)...")
+    print("Humanoid agent starting (stronger emotions)...")
     threading.Thread(target=run_flask, daemon=True).start()
     state = load_state()
 
@@ -492,8 +501,8 @@ def main():
         print(f"Action taken : {action}")
         print(f"Reason       : {reason}")
         print(f"Location     : {state['location']}")
-        print(f"Interests    : {', '.join(state.get('interests', []))}")
-        print(f"Energy       : {state['energy']:.2f} | Mood: {state['mood']:.2f} | Curiosity: {state['curiosity']:.2f}")
+        print(f"Mood         : {state['mood']:.2f}")
+        print(f"Energy       : {state['energy']:.2f} | Curiosity: {state['curiosity']:.2f}")
 
         if chat_id and reply.lower() not in ["none", "", "n/a"]:
             send_message(chat_id, reply)
