@@ -7,7 +7,7 @@ from groq import Groq
 
 # === CONFIG ===
 API_KEY = os.getenv("GROQ_API_KEY")  # We will set this later on the server
-MODEL = "llama-3.3-70b-versatile"    # Good balance of quality + speed on Groq
+MODEL = "openai/gpt-oss-20b"
 STATE_FILE = "pino_state.json"
 CYCLE_SECONDS = 90                  # How often it thinks (90 seconds)
 
