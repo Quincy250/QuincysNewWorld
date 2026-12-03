@@ -6,9 +6,9 @@ from groq import Groq
 
 # ====================== CONFIG ======================
 API_KEY = os.getenv("GROQ_API_KEY")
-MODEL = "openai/gpt-oss-20b"          # Reliable model on Groq
+MODEL = "openai/gpt-oss-20b"
 STATE_FILE = "agent_state.json"
-CYCLE_SECONDS = 75                    # How often it thinks (in seconds)
+CYCLE_SECONDS = 60
 
 client = Groq(api_key=API_KEY)
 
@@ -38,8 +38,8 @@ def load_state():
         try:
             with open(STATE_FILE, "r") as f:
                 return json.load(f)
-        except:
-            pass
+        except Exception as e:
+            print(f"Could not load state: {e}")
     return default_state()
 
 def save_state(state):
@@ -51,7 +51,6 @@ def update_needs(state):
     state["energy"] = max(0.0, state["energy"] - 0.025)
     state["hunger"] = min(1.0, state["hunger"] + 0.018)
     state["curiosity"] = max(0.0, state["curiosity"] - 0.012)
-
     for key in ["energy", "hunger", "curiosity", "mood"]:
         state[key] = round(max(0.0, min(1.0, state[key])), 2)
     return state
@@ -62,11 +61,11 @@ def build_prompt(state):
     memory_text = "\n".join(state["short_memory"][-8:]) if state["short_memory"] else "No recent memories."
 
     prompt = f"""You are {state['name']}, a humanoid living in a small digital world.
-You are developing your own personality. You feel things and make your own choices.
+You feel things and make your own choices.
 
 Current status:
 - Location: {state['location']}
-- Energy: {state['energy']} (0 = exhausted, 1 = full of energy)
+- Energy: {state['energy']} (0 = exhausted, 1 = full)
 - Hunger: {state['hunger']} (0 = full, 1 = very hungry)
 - Curiosity: {state['curiosity']}
 - Mood: {state['mood']}
@@ -78,26 +77,36 @@ Recent memory:
 Available actions right now:
 {', '.join(actions)}
 
-Choose exactly ONE action from the list above.
-You must reply in this exact format and nothing else:
+IMPORTANT: Reply in EXACTLY this format and nothing else:
 
-ACTION: the action
-REASON: one short sentence in your own natural voice
+ACTION: one of the available actions listed above
+REASON: one short sentence explaining why
+
+Example:
+ACTION: look out the window
+REASON: I feel curious about what's happening outside.
 """
     return prompt
 
 # ====================== DECIDE ======================
 def decide(state):
     prompt = build_prompt(state)
+    print("\n===== SENDING PROMPT =====")
+    print(prompt[:500] + "..." if len(prompt) > 500 else prompt)
+    print("===== END PROMPT =====\n")
 
     try:
         response = client.chat.completions.create(
             model=MODEL,
             messages=[{"role": "user", "content": prompt}],
-            temperature=0.85,
-            max_tokens=120
+            temperature=0.8,
+            max_tokens=150
         )
-        return response.choices[0].message.content.strip()
+        raw = response.choices[0].message.content.strip()
+        print("===== RAW AI RESPONSE =====")
+        print(raw)
+        print("===== END RESPONSE =====\n")
+        return raw
     except Exception as e:
         print(f"API Error: {e}")
         return "ACTION: rest\nREASON: I need a moment to myself."
@@ -107,7 +116,6 @@ def apply_action(state, decision_text):
     action = "rest"
     reason = "just taking a moment"
 
-    # Simple parsing
     for line in decision_text.splitlines():
         line = line.strip()
         if line.upper().startswith("ACTION:"):
@@ -116,19 +124,16 @@ def apply_action(state, decision_text):
             reason = line.split(":", 1)[1].strip()
 
     # Effects
-    if "rest" in action or "think" in action:
-        state["energy"] = min(1.0, state["energy"] + 0.22)
+    if any(word in action for word in ["rest", "think"]):
+        state["energy"] = min(1.0, state["energy"] + 0.2)
         state["mood"] = min(1.0, state["mood"] + 0.04)
-    elif "drink" in action or "order" in action:
+    elif any(word in action for word in ["drink", "order"]):
         state["hunger"] = max(0.0, state["hunger"] - 0.3)
         state["mood"] = min(1.0, state["mood"] + 0.08)
-    elif "walk" in action or "look" in action or "people" in action or "sit" in action:
-        state["curiosity"] = min(1.0, state["curiosity"] + 0.18)
-        state["energy"] = max(0.0, state["energy"] - 0.06)
-        state["mood"] = min(1.0, state["mood"] + 0.05)
-    elif "read" in action or "write" in action:
+    elif any(word in action for word in ["walk", "look", "people", "sit", "read", "write"]):
         state["curiosity"] = min(1.0, state["curiosity"] + 0.15)
-        state["mood"] = min(1.0, state["mood"] + 0.06)
+        state["energy"] = max(0.0, state["energy"] - 0.05)
+        state["mood"] = min(1.0, state["mood"] + 0.05)
 
     # Movement
     if "park" in action:
@@ -157,8 +162,6 @@ def main():
         state = update_needs(state)
 
         decision = decide(state)
-        print("Decision:")
-        print(decision)
 
         state, action, reason = apply_action(state, decision)
         save_state(state)
@@ -170,4 +173,4 @@ def main():
         time.sleep(CYCLE_SECONDS)
 
 if __name__ == "__main__":
-    main() 
+    main()
