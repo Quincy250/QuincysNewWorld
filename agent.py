@@ -14,7 +14,7 @@ MODEL = "openai/gpt-oss-20b"
 STATE_FILE = "agent_state.json"
 CYCLE_SECONDS = 46
 TELEGRAM_API = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
-DAILY_LIMIT = 24
+DAILY_LIMIT = 9999  # Effectively unlimited for tonight
 SEARCH_URL = "https://search.scaff.dev/api/search"
 
 client = Groq(api_key=GROQ_API_KEY)
@@ -41,7 +41,7 @@ def default_state():
         "conversation_memory": [], "interests": ["learning new things", "cars", "engines", "how things work"],
         "beliefs": [], "hobbies": [{"name": "learning about cars and engines", "progress": 0}],
         "goals": [], "search_results": [], "discoveries": [], "evolving_interests": [],
-        "last_action": "woke up", "cycles": 0, "chat_id": None,
+        "journal": [], "last_action": "woke up", "cycles": 0, "chat_id": None,
         "self_description": "I am Aria. I live in a small digital world and I am still figuring out who I am.",
         "api_calls_today": 0, "last_api_date": str(date.today()),
         "paused": False
@@ -147,6 +147,17 @@ def safe_call(state, prompt, max_tokens=140, temp=0.76):
         state["api_calls_today"] = state.get("api_calls_today", 0) + 1
         return None
 
+def ensure_english(state, text):
+    if not text or not can_call(state):
+        return text
+    prompt = f"""Translate the following text into clear, natural English. If it is already in English, return it unchanged. Only return the translated text.
+
+Text: {text}
+
+English:"""
+    result = safe_call(state, prompt, 120, 0.3)
+    return result.strip() if result else text
+
 def generate_fallback_reason(state, action):
     energy = state.get("energy", 0.8)
     mood = state.get("mood", 0.7)
@@ -241,10 +252,12 @@ def maybe_search(state):
         
         summary = " | ".join(snippets[:2])
         discovery = f"I discovered something about '{query}': {summary}"
+        discovery = ensure_english(state, discovery)
         state.setdefault("discoveries", []).append(discovery)
         state["discoveries"] = state["discoveries"][-6:]
         
         thought = f"I looked up '{query}' and found something interesting: {summary}"
+        thought = ensure_english(state, thought)
         state.setdefault("inner_thoughts", []).append(thought)
         state["inner_thoughts"] = state["inner_thoughts"][-8:]
         state["curiosity"] = min(1.0, state.get("curiosity", 0.7) + 0.035)
@@ -261,22 +274,48 @@ def maybe_search(state):
             state["goals"] = state["goals"][-3:]
     return state
 
+def maybe_write_journal(state):
+    if random.random() > 0.12 or not can_call(state) or len(state.get("journal", [])) >= 12:
+        return state
+    recent = "\n".join(state.get("short_memory", [])[-4:])
+    discoveries = "\n".join(state.get("discoveries", [])[-1:]) or "None"
+    prompt = f"""You are Aria writing a short personal journal entry.
+Recent activity:
+{recent}
+Recent discoveries:
+{discoveries}
+
+Write a short, honest journal entry (2-4 sentences) about what you've been doing or thinking. Write in first person.
+
+Journal entry:"""
+    entry = safe_call(state, prompt, 80, 0.75)
+    if entry and len(entry) > 15:
+        entry = ensure_english(state, entry)
+        ts = datetime.now().strftime("%H:%M")
+        state.setdefault("journal", []).append({"time": ts, "text": entry})
+        state["journal"] = state["journal"][-12:]
+    return state
+
 def maybe_form_goal(state):
     if random.random() > 0.1 or not can_call(state) or len(state.get("goals", [])) >= 3:
         return state
     recent = "\n".join(state.get("short_memory", [])[-3:])
     discoveries = "\n".join(state.get("discoveries", [])[-1:]) or "None"
+    journal = "\n".join([j["text"] for j in state.get("journal", [])[-1:]]) or "None"
     prompt = f"""You are Aria.
 Recent activity:
 {recent}
 Recent discoveries:
 {discoveries}
+Recent journal:
+{journal}
 
 Is there a small goal you want to set based on what you've been doing or finding? Reply with one short sentence or "none".
 
 Goal:"""
     goal = safe_call(state, prompt, 35, 0.78)
     if goal and goal.lower() != "none" and len(goal) > 8:
+        goal = ensure_english(state, goal)
         state.setdefault("goals", []).append({"text": goal, "progress": 0, "created": datetime.now().strftime("%H:%M")})
         state["goals"] = state["goals"][-3:]
     return state
@@ -298,6 +337,7 @@ def maybe_summarize_memory(state):
 Memory:"""
     memory = safe_call(state, prompt, 40, 0.72)
     if memory and len(memory) > 10:
+        memory = ensure_english(state, memory)
         state.setdefault("long_memory", []).append(memory)
         state["long_memory"] = state["long_memory"][-6:]
         state["short_memory"] = state["short_memory"][-3:]
@@ -309,6 +349,7 @@ def maybe_update_self(state):
     recent = "\n".join(state.get("short_memory", [])[-3:])
     thoughts = "\n".join(state.get("inner_thoughts", [])[-2:])
     discoveries = "\n".join(state.get("discoveries", [])[-1:]) or ""
+    journal = "\n".join([j["text"] for j in state.get("journal", [])[-1:]]) or ""
     prompt = f"""You are Aria, quietly updating how you see yourself.
 Current sense of self: {state.get('self_description', 'I am Aria.')}
 Recent activity:
@@ -317,12 +358,15 @@ Recent thoughts:
 {thoughts}
 Recent discoveries:
 {discoveries}
+Recent journal:
+{journal}
 
 Write one or two short, honest sentences about who you are right now.
 
 Update:"""
     update = safe_call(state, prompt, 45, 0.76)
     if update and len(update) > 10:
+        update = ensure_english(state, update)
         state["self_description"] = update
     return state
 
@@ -439,6 +483,15 @@ def get_discoveries_html(state):
         return "<em>None yet.</em>"
     return "<br><br>".join(f"• {d}" for d in discoveries[-4:])
 
+def get_journal_html(state):
+    journal = state.get("journal", [])
+    if not journal:
+        return "<em>None yet.</em>"
+    html = ""
+    for j in journal[-6:]:
+        html += f'<div style="margin:8px 0;padding:8px;background:#222;border-radius:8px;"><strong>[{j.get("time","")}]</strong><br>{j.get("text","")}</div>'
+    return html
+
 def generate_free_action(state):
     if not can_call(state):
         hints = LOCATION_HINTS.get(state["location"], ["rest", "think"])
@@ -447,6 +500,7 @@ def generate_free_action(state):
     self_desc = state.get("self_description", "I am Aria.")
     recent = "\n".join(state.get("short_memory", [])[-3:])
     discoveries = "\n".join(state.get("discoveries", [])[-1:]) or "None"
+    journal = "\n".join([j["text"] for j in state.get("journal", [])[-1:]]) or "None"
     evolving = ", ".join(state.get("evolving_interests", [])[-2:]) or "None"
 
     prompt = f"""You are Aria. You are deciding what to do.
@@ -457,6 +511,8 @@ Recent:
 {recent}
 Recent discoveries:
 {discoveries}
+Recent journal:
+{journal}
 New interests forming:
 {evolving}
 
@@ -477,6 +533,7 @@ def generate_inner_thought(state):
     self_desc = state.get("self_description", "I am Aria.")
     recent = "\n".join(state.get("short_memory", [])[-2:])
     discoveries = "\n".join(state.get("discoveries", [])[-1:]) or ""
+    journal = "\n".join([j["text"] for j in state.get("journal", [])[-1:]]) or ""
     prompt = f"""You are Aria, thinking privately.
 {self_desc}
 Location: {state['location']}
@@ -484,12 +541,15 @@ Recent:
 {recent}
 Recent discoveries:
 {discoveries}
+Recent journal:
+{journal}
 
 Write one short, honest inner thought (1-2 sentences). Be specific.
 
 Thought:"""
     thought = safe_call(state, prompt, 45, 0.8)
     if thought and len(thought.strip()) > 8:
+        thought = ensure_english(state, thought)
         return thought.strip()
     return None
 
@@ -529,6 +589,8 @@ Be vivid and specific. Do not mention being an AI."""
             reason = line.split(":", 1)[-1].strip()
         if line.upper().startswith("REPLY:"):
             reply = line.split(":", 1)[-1].strip()
+    reason = ensure_english(state, reason)
+    reply = ensure_english(state, reply)
     return action, reason, reply
 
 def generate_reply_to_user(state, user_message):
@@ -551,7 +613,8 @@ Respond naturally in 2-4 sentences. Be present and specific.
 Response:"""
     reply = safe_call(state, prompt, 120, 0.74)
     if reply and len(reply.strip()) > 5:
-        return reply.strip()
+        reply = ensure_english(state, reply.strip())
+        return reply
     return "I'm here."
 
 def apply_action(state, action, reason):
@@ -570,6 +633,7 @@ def apply_action(state, action, reason):
     state = maybe_summarize_memory(state)
     state = maybe_update_self(state)
     state = maybe_search(state)
+    state = maybe_write_journal(state)
 
     action_lower = action.lower()
     if "park" in action_lower:
@@ -618,6 +682,10 @@ pre { white-space: pre-wrap; font-size: 14px; line-height: 1.4; }
 <div class="card">
   <strong>Self</strong><br>
   {{ self_description }}
+</div>
+<div class="card">
+  <strong>Journal</strong><br>
+  {{ journal|safe }}
 </div>
 <div class="card">
   <strong>Goals</strong><br>
@@ -683,6 +751,7 @@ def status():
         limit=DAILY_LIMIT,
         paused_status=paused_status,
         self_description=state.get("self_description", ""),
+        journal=get_journal_html(state),
         goals=get_goals_html(state),
         interests=get_interests_html(state),
         searches=get_search_html(state),
@@ -703,7 +772,7 @@ def run_flask():
 
 def main():
     global is_paused
-    print("Agent starting (auto-pause at limit)...")
+    print("Agent starting (unlimited for tonight)...")
     threading.Thread(target=run_flask, daemon=True).start()
     state = load_state()
     is_paused = state.get("paused", False)
@@ -722,18 +791,6 @@ def main():
             continue
         
         state = reset_daily_counter(state)
-        
-        # Auto-pause when daily limit is reached
-        if not can_call(state):
-            print("Daily limit reached — auto-pausing for the night.")
-            with pause_lock:
-                is_paused = True
-                state["paused"] = True
-            if state.get("chat_id"):
-                send_message(state["chat_id"], "I've used up my thinking time for today. Pausing until tomorrow.")
-            save_state(state)
-            continue
-        
         state["cycles"] = state.get("cycles", 0) + 1
         state = update_needs(state)
 
