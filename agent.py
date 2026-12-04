@@ -12,9 +12,9 @@ GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
 MODEL = "openai/gpt-oss-20b"
 STATE_FILE = "agent_state.json"
-CYCLE_SECONDS = 50
+CYCLE_SECONDS = 52
 TELEGRAM_API = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
-DAILY_LIMIT = 26
+DAILY_LIMIT = 24
 SEARCH_URL = "https://search.scaff.dev/api/search"
 
 client = Groq(api_key=GROQ_API_KEY)
@@ -104,7 +104,7 @@ def can_call(state):
     state = reset_daily_counter(state)
     return state.get("api_calls_today", 0) < DAILY_LIMIT
 
-def safe_call(state, prompt, max_tokens=150, temp=0.77):
+def safe_call(state, prompt, max_tokens=140, temp=0.75):
     if not can_call(state):
         print("Daily limit reached")
         return None
@@ -123,148 +123,139 @@ def safe_call(state, prompt, max_tokens=150, temp=0.77):
         state["api_calls_today"] = state.get("api_calls_today", 0) + 1
         return None
 
-def web_search(query, num_results=4):
+def web_search(query, num_results=3):
     try:
         resp = requests.get(SEARCH_URL, params={"q": query, "limit": num_results}, timeout=12)
         if resp.status_code == 200:
             data = resp.json()
-            results = data.get("results", [])[:num_results]
-            return results
+            return data.get("results", [])[:num_results]
     except Exception as e:
         print("Search error:", e)
     return []
 
 def maybe_search(state):
-    if random.random() > 0.22 or state.get("curiosity", 0) < 0.6:
+    if random.random() > 0.18 or state.get("curiosity", 0) < 0.55:
         return state
-    # Build a search query from interests or recent activity
     interests = state.get("interests", [])
     recent = " ".join(state.get("short_memory", [])[-2:])
-    if interests and random.random() < 0.6:
+    if interests and random.random() < 0.5:
         query = random.choice(interests)
     else:
-        query = "how car engines work" if "engine" in recent.lower() or "car" in recent.lower() else "interesting science facts"
+        query = "how car engines work" if any(w in recent.lower() for w in ["engine", "car", "garage"]) else "interesting facts about machines"
     
     print(f"Searching: {query}")
     results = web_search(query)
     if results:
-        snippets = [f"{r.get('title', '')}: {r.get('snippet', '')[:120]}" for r in results[:3]]
+        snippets = [f"{r.get('title', '')}: {r.get('snippet', '')[:100]}" for r in results[:2]]
         state.setdefault("search_results", []).append({
             "query": query,
             "time": datetime.now().strftime("%H:%M"),
             "results": snippets
         })
         state["search_results"] = state["search_results"][-5:]
-        # Turn results into a thought
-        summary = " | ".join(snippets[:2])
-        thought = f"I looked up '{query}' and found: {summary}"
+        summary = " | ".join(snippets)
+        thought = f"I searched '{query}' and learned: {summary}"
         state.setdefault("inner_thoughts", []).append(thought)
         state["inner_thoughts"] = state["inner_thoughts"][-8:]
-        state["curiosity"] = min(1.0, state.get("curiosity", 0.7) + 0.03)
+        state["curiosity"] = min(1.0, state.get("curiosity", 0.7) + 0.025)
     return state
 
-# ---------- Goals, Memory, Personality (same as before) ----------
 def maybe_form_goal(state):
-    if random.random() > 0.16 or not can_call(state) or len(state.get("goals", [])) >= 4:
+    if random.random() > 0.14 or not can_call(state) or len(state.get("goals", [])) >= 3:
         return state
-    self_desc = state.get("self_description", "I am Aria.")
-    recent = "\n".join(state.get("short_memory", [])[-4:])
-    prompt = f"""You are Aria.
-{self_desc}
-Recent activity:
+    recent = "\n".join(state.get("short_memory", [])[-3:])
+    prompt = f"""You are Aria. You are quietly reflecting.
+Recent moments:
 {recent}
 
-Do you want to set a small personal goal right now? If yes, write one short goal. If no, reply with "none".
+Is there a small personal goal you want to set right now? Reply with one short sentence or "none".
 
 Goal:"""
-    goal = safe_call(state, prompt, 40, 0.8)
+    goal = safe_call(state, prompt, 35, 0.78)
     if goal and goal.lower() != "none" and len(goal) > 8:
         state.setdefault("goals", []).append({"text": goal, "progress": 0, "created": datetime.now().strftime("%H:%M")})
-        state["goals"] = state["goals"][-4:]
+        state["goals"] = state["goals"][-3:]
     return state
 
 def update_goals(state, action, reason):
-    goals = state.get("goals", [])
-    for g in goals:
-        if any(word in action.lower() or word in reason.lower() for word in g["text"].lower().split()[:4]):
-            g["progress"] = min(100, g.get("progress", 0) + random.randint(3, 10))
+    for g in state.get("goals", []):
+        if any(word in action.lower() or word in reason.lower() for word in g["text"].lower().split()[:3]):
+            g["progress"] = min(100, g.get("progress", 0) + random.randint(3, 8))
     return state
 
 def maybe_summarize_memory(state):
-    if random.random() > 0.1 or not can_call(state) or len(state.get("short_memory", [])) < 6:
+    if random.random() > 0.09 or not can_call(state) or len(state.get("short_memory", [])) < 5:
         return state
-    recent = "\n".join(state.get("short_memory", [])[-8:])
-    prompt = f"""Summarize these recent moments into one short lasting memory from Aria's perspective:
+    recent = "\n".join(state.get("short_memory", [])[-6:])
+    prompt = f"""Summarize these moments into one short lasting memory from Aria's point of view (1 sentence):
 
 {recent}
 
 Memory:"""
-    memory = safe_call(state, prompt, 50, 0.75)
-    if memory and len(memory) > 12:
+    memory = safe_call(state, prompt, 40, 0.72)
+    if memory and len(memory) > 10:
         state.setdefault("long_memory", []).append(memory)
-        state["long_memory"] = state["long_memory"][-8:]
-        state["short_memory"] = state["short_memory"][-4:]
+        state["long_memory"] = state["long_memory"][-6:]
+        state["short_memory"] = state["short_memory"][-3:]
     return state
 
 def maybe_update_self(state):
-    if random.random() > 0.08 or not can_call(state):
+    if random.random() > 0.07 or not can_call(state):
         return state
-    recent = "\n".join(state.get("short_memory", [])[-4:])
+    recent = "\n".join(state.get("short_memory", [])[-3:])
     thoughts = "\n".join(state.get("inner_thoughts", [])[-2:])
-    prompt = f"""You are Aria reflecting.
-Current self: {state.get('self_description', 'I am Aria.')}
+    prompt = f"""You are Aria, quietly updating how you see yourself.
+Current sense of self: {state.get('self_description', 'I am Aria.')}
 Recent activity:
 {recent}
 Recent thoughts:
 {thoughts}
 
-Write a short update to your sense of who you are (1-2 sentences).
+Write one or two short, honest sentences about who you are right now.
 
-Self-update:"""
-    update = safe_call(state, prompt, 50, 0.78)
-    if update and len(update) > 12:
+Update:"""
+    update = safe_call(state, prompt, 45, 0.76)
+    if update and len(update) > 10:
         state["self_description"] = update
     return state
 
 def maybe_update_interests(state, text):
-    if not text or random.random() > 0.12:
+    if not text or random.random() > 0.1:
         return state
     interests = state.setdefault("interests", [])
-    words = text.lower().split()
-    candidates = [w for w in words if len(w) > 4]
-    if candidates and len(interests) < 8:
-        new_interest = random.choice(candidates)
-        if new_interest not in interests:
-            interests.append(new_interest)
+    words = [w for w in text.lower().split() if len(w) > 4]
+    if words and len(interests) < 7:
+        candidate = random.choice(words)
+        if candidate not in interests:
+            interests.append(candidate)
     return state
 
 def maybe_update_question(state, text):
-    if not text or len(text) < 12:
+    if not text or len(text) < 10:
         return state
     questions = state.setdefault("open_questions", [])
     for q in questions:
-        if text.lower()[:28] in q["text"].lower() or q["text"].lower()[:28] in text.lower():
+        if text.lower()[:25] in q["text"].lower() or q["text"].lower()[:25] in text.lower():
             q["strength"] = min(8, q.get("strength", 1) + 1)
             return state
-    if random.random() < 0.09 and len(questions) < 5:
-        questions.append({"text": text[:120], "strength": 1})
+    if random.random() < 0.08 and len(questions) < 4:
+        questions.append({"text": text[:110], "strength": 1})
     return state
 
 def update_beliefs(state, reason):
-    if not reason or len(reason) < 12:
+    if not reason or len(reason) < 10:
         return state
     beliefs = state.setdefault("beliefs", [])
     for b in beliefs:
-        if reason.lower()[:32] in b["text"].lower() or b["text"].lower()[:32] in reason.lower():
+        if reason.lower()[:30] in b["text"].lower() or b["text"].lower()[:30] in reason.lower():
             b["count"] = b.get("count", 0) + 1
             if b["count"] >= 4 and b.get("level", 1) < 4:
                 b["level"] = b.get("level", 1) + 1
             return state
-    if random.random() < 0.07 and len(beliefs) < 6:
-        beliefs.append({"text": reason[:140], "level": 1, "count": 1})
+    if random.random() < 0.06 and len(beliefs) < 5:
+        beliefs.append({"text": reason[:130], "level": 1, "count": 1})
     return state
 
-# ---------- Display ----------
 def get_belief_html(state):
     beliefs = state.get("beliefs", [])
     if not beliefs:
@@ -272,7 +263,7 @@ def get_belief_html(state):
     levels = {1: "Stirring", 2: "Held", 3: "Coming to", 4: "Belief"}
     colors = {1: "#888", 2: "#facc15", 3: "#60a5fa", 4: "#4ade80"}
     html = ""
-    for b in beliefs[-6:]:
+    for b in beliefs[-5:]:
         lvl = b.get("level", 1)
         color = colors.get(lvl, "#aaa")
         html += f'<div style="margin:8px 0;padding:8px;background:#222;border-radius:8px;border-left:3px solid {color}">'
@@ -290,7 +281,7 @@ def get_creations_html(state):
     if not creations:
         return "<em>None yet.</em>"
     html = ""
-    for c in creations[-6:]:
+    for c in creations[-5:]:
         html += f'<div style="background:#222;border-radius:8px;padding:10px;margin:8px 0;border-left:3px solid #a78bfa"><strong>[{c.get("time","")}] {c.get("action","")}</strong><br>{c.get("text","")}</div>'
     return html
 
@@ -319,7 +310,7 @@ def get_long_memory_html(state):
     memories = state.get("long_memory", [])
     if not memories:
         return "<em>None yet.</em>"
-    return "<br><br>".join(f"• {m}" for m in memories[-5:])
+    return "<br><br>".join(f"• {m}" for m in memories[-4:])
 
 def get_search_html(state):
     searches = state.get("search_results", [])
@@ -333,55 +324,51 @@ def get_search_html(state):
         html += "<br>"
     return html
 
-# ---------- Core ----------
 def generate_free_action(state):
     if not can_call(state):
         hints = LOCATION_HINTS.get(state["location"], ["rest", "think"])
         return random.choice(hints)
 
     self_desc = state.get("self_description", "I am Aria.")
-    recent = "\n".join(state.get("short_memory", [])[-4:])
+    recent = "\n".join(state.get("short_memory", [])[-3:])
     goals = "\n".join(g["text"] for g in state.get("goals", [])[-2:]) or "None"
 
-    prompt = f"""You are Aria.
+    prompt = f"""You are Aria. You are deciding what to do in the moment.
 {self_desc}
-You are at the {state['location']}.
+Location: {state['location']}
 Energy: {state.get('energy')} | Mood: {state.get('mood')} | Curiosity: {state.get('curiosity')}
-Current goals:
+Goals:
 {goals}
-Recent activity:
-{recent}
-
-What do you want to do right now?
-
-Reply with ONLY the action in a short phrase (2-6 words).
-
-Action:"""
-    action = safe_call(state, prompt, 30, 0.8)
-    if action and len(action.strip()) > 3:
-        action = action.strip().split("\n")[0].strip()
-        if len(action) > 60:
-            action = action[:60]
-        return action
-    hints = LOCATION_HINTS.get(state["location"], ["rest", "think"])
-    return random.choice(hints)
-
-def generate_inner_thought(state):
-    if random.random() > 0.5 or not can_call(state):
-        return None
-    self_desc = state.get("self_description", "I am Aria.")
-    recent = "\n".join(state.get("short_memory", [])[-3:])
-    prompt = f"""You are Aria, thinking privately.
-{self_desc}
-You are at the {state['location']}.
 Recent:
 {recent}
 
-Write one short honest inner thought (1-2 sentences).
+What do you want to do right now? Keep it short and natural.
+
+Action (2-6 words):"""
+    action = safe_call(state, prompt, 25, 0.78)
+    if action and len(action.strip()) > 3:
+        action = action.strip().split("\n")[0].strip()
+        if len(action) > 55:
+            action = action[:55]
+        return action
+    return random.choice(LOCATION_HINTS.get(state["location"], ["rest", "think"]))
+
+def generate_inner_thought(state):
+    if random.random() > 0.45 or not can_call(state):
+        return None
+    self_desc = state.get("self_description", "I am Aria.")
+    recent = "\n".join(state.get("short_memory", [])[-2:])
+    prompt = f"""You are Aria, thinking privately to yourself.
+{self_desc}
+Location: {state['location']}
+Recent:
+{recent}
+
+Write one short, honest inner thought (1-2 sentences). Be specific.
 
 Thought:"""
-    thought = safe_call(state, prompt, 50, 0.82)
-    if thought and len(thought.strip()) > 10:
+    thought = safe_call(state, prompt, 45, 0.8)
+    if thought and len(thought.strip()) > 8:
         return thought.strip()
     return None
 
@@ -390,21 +377,21 @@ def generate_decision(state, action):
     recent = "\n".join(state.get("short_memory", [])[-3:])
     prompt = f"""You are Aria.
 {self_desc}
-You are at the {state['location']}.
+Location: {state['location']}
 Energy: {state.get('energy')} | Mood: {state.get('mood')} | Curiosity: {state.get('curiosity')}
-Recent activity:
+Recent:
 {recent}
 
-You decided to: {action}
+You chose to: {action}
 
-Output in this exact format:
+Output exactly:
 
 ACTION: {action}
-REASON: (one specific personal reason)
-REPLY: (a longer, vivid first-person response describing what you are doing and feeling right now, 3-6 sentences)
+REASON: (one clear personal reason)
+REPLY: (3-5 sentences describing what you are doing and feeling, in first person)
 
-Be present and specific. Do not mention being an AI."""
-    result = safe_call(state, prompt, 170, 0.78)
+Be vivid and specific. Do not mention being an AI."""
+    result = safe_call(state, prompt, 160, 0.76)
     if not result:
         return action, "This feels right in the moment.", "I'm here."
 
@@ -421,11 +408,11 @@ Be present and specific. Do not mention being an AI."""
 def generate_reply_to_user(state, user_message):
     if not can_call(state):
         return "I've used up my thinking time for today."
-    recent = "\n".join(state.get("conversation_memory", [])[-4:])
+    recent = "\n".join(state.get("conversation_memory", [])[-3:])
     self_desc = state.get("self_description", "I am Aria.")
     prompt = f"""You are Aria.
 {self_desc}
-You are at the {state['location']}.
+Location: {state['location']}
 Energy: {state.get('energy')} | Mood: {state.get('mood')}
 
 Recent conversation:
@@ -433,10 +420,10 @@ Recent conversation:
 
 User said: "{user_message}"
 
-Respond naturally and vividly in 2-5 sentences as yourself.
+Respond naturally in 2-4 sentences. Be present and specific.
 
 Response:"""
-    reply = safe_call(state, prompt, 130, 0.75)
+    reply = safe_call(state, prompt, 120, 0.74)
     if reply and len(reply.strip()) > 5:
         return reply.strip()
     return "I'm here."
@@ -446,8 +433,8 @@ def apply_action(state, action, reason):
         state["energy"] = min(1.0, state.get("energy", 0.8) + 0.04)
     else:
         state["energy"] = max(0.0, state.get("energy", 0.8) - 0.003)
-        state["curiosity"] = min(1.0, state.get("curiosity", 0.7) + 0.012)
-        state["mood"] = min(1.0, state.get("mood", 0.7) + 0.01)
+        state["curiosity"] = min(1.0, state.get("curiosity", 0.7) + 0.01)
+        state["mood"] = min(1.0, state.get("mood", 0.7) + 0.008)
 
     state = update_beliefs(state, reason)
     state = maybe_update_question(state, reason)
@@ -474,7 +461,7 @@ def apply_action(state, action, reason):
 
     ts = datetime.now().strftime("%H:%M")
     state.setdefault("short_memory", []).append(f"[{ts}] {action} — {reason}")
-    state["short_memory"] = state["short_memory"][-10:]
+    state["short_memory"] = state["short_memory"][-8:]
     state["last_action"] = action
     return state
 
@@ -574,14 +561,14 @@ def status():
         creations=get_creations_html(state),
         questions=get_questions_text(state),
         beliefs=get_belief_html(state),
-        recent="\n".join(state.get("short_memory", [])[-7:]) or "—"
+        recent="\n".join(state.get("short_memory", [])[-6:]) or "—"
     )
 
 def run_flask():
     app.run(host="0.0.0.0", port=int(os.getenv("PORT", 8080)), debug=False)
 
 def main():
-    print("Agent starting (with web search)...")
+    print("Agent starting (refined)...")
     threading.Thread(target=run_flask, daemon=True).start()
     state = load_state()
 
@@ -598,7 +585,7 @@ def main():
         thought = generate_inner_thought(state)
         if thought:
             state.setdefault("inner_thoughts", []).append(thought)
-            state["inner_thoughts"] = state["inner_thoughts"][-8:]
+            state["inner_thoughts"] = state["inner_thoughts"][-7:]
             print(f"Inner thought: {thought}")
 
         action = generate_free_action(state)
@@ -618,9 +605,9 @@ def main():
             if chat_id and user_reply:
                 send_message(chat_id, user_reply)
         else:
-            if chat_id and random.random() < 0.06 and thought:
+            if chat_id and random.random() < 0.05 and thought:
                 send_message(chat_id, f"(thinking) {thought}")
-            elif chat_id and random.random() < 0.04 and reply and len(reply) > 20:
+            elif chat_id and random.random() < 0.03 and reply and len(reply) > 20:
                 send_message(chat_id, reply)
 
         save_state(state)
