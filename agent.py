@@ -12,27 +12,22 @@ GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
 MODEL = "openai/gpt-oss-20b"
 STATE_FILE = "agent_state.json"
-CYCLE_SECONDS = 55
+CYCLE_SECONDS = 50
 TELEGRAM_API = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
-DAILY_LIMIT = 40
+DAILY_LIMIT = 35
 
 client = Groq(api_key=GROQ_API_KEY)
 last_update_id = 0
 app = Flask(__name__)
 
-LOCATIONS = {
-    "house": ["rest", "think", "look out the window", "read", "write in journal", "work on a hobby", "listen to music", "go to the park", "go to the cafe", "go to the library", "go to the garage"],
-    "park": ["walk around", "sit on a bench", "people watch", "look at the sky", "explore a little", "go to the cafe", "go to the library", "go home"],
-    "cafe": ["order a drink", "sit quietly", "people watch", "write in journal", "look out the window", "go to the park", "go to the library", "go home"],
-    "library": ["browse books", "read quietly", "sit by the window", "take notes", "research how cars work", "research engines", "go to the cafe", "go home"],
-    "garage": ["look at the cars", "examine an engine", "research how the engine works", "sit and think", "look at tools", "go to the street", "go home"],
-    "street": ["watch cars drive by", "sit on a bench", "people watch", "go to the garage", "go home"],
-    "town square": ["walk around", "people watch", "sit on a bench", "go to the park", "go to the cafe", "go home"],
-    "garden": ["walk among the flowers", "sit on a bench", "look at the plants", "go home"],
-    "bookstore": ["browse the shelves", "read a book", "look for books about cars", "go to the cafe", "go home"],
-    "art gallery": ["look at the paintings", "sit and observe", "go to the cafe", "go home"],
-    "car show": ["walk around and look at cars", "examine a car up close", "go to the street", "go home"],
-    "riverside": ["walk along the path", "sit by the water", "watch the water", "go home"]
+# Still used as soft guidance, but she can invent actions
+LOCATION_HINTS = {
+    "house": ["rest", "think", "look out the window", "read", "write in journal", "go to the park", "go to the garage"],
+    "park": ["walk around", "sit on a bench", "people watch", "go to the cafe", "go home"],
+    "cafe": ["sit quietly", "people watch", "write in journal", "go to the park", "go home"],
+    "library": ["browse books", "read quietly", "research engines", "go home"],
+    "garage": ["look at the cars", "examine an engine", "sit and think", "look at tools", "go home"],
+    "street": ["watch cars drive by", "sit on a bench", "go to the garage", "go home"],
 }
 
 def default_state():
@@ -100,7 +95,7 @@ def check_messages(state):
     return None, state.get("chat_id")
 
 def update_needs(state):
-    state["energy"] = max(0.0, round(state.get("energy", 0.8) - 0.004, 2))
+    state["energy"] = max(0.0, round(state.get("energy", 0.8) - 0.003, 2))
     state["hunger"] = min(1.0, round(state.get("hunger", 0.3) + 0.002, 2))
     state["curiosity"] = max(0.0, round(state.get("curiosity", 0.7) - 0.001, 2))
     return state
@@ -109,7 +104,7 @@ def can_call(state):
     state = reset_daily_counter(state)
     return state.get("api_calls_today", 0) < DAILY_LIMIT
 
-def safe_call(state, prompt, max_tokens=180, temp=0.75):
+def safe_call(state, prompt, max_tokens=200, temp=0.78):
     if not can_call(state):
         print("Daily limit reached")
         return None
@@ -189,9 +184,38 @@ def get_interests_html(state):
         return "<em>None yet.</em>"
     return "<br>".join(f"• {i}" for i in interests)
 
-def choose_action(state):
-    actions = LOCATIONS.get(state["location"], ["rest", "think"])
-    return random.choice(actions)
+def generate_free_action(state):
+    """Let her invent what she wants to do instead of only picking from a list."""
+    if not can_call(state):
+        hints = LOCATION_HINTS.get(state["location"], ["rest", "think"])
+        return random.choice(hints)
+
+    self_desc = state.get("self_description", "I am Aria.")
+    recent = "\n".join(state.get("short_memory", [])[-4:])
+    hints = ", ".join(LOCATION_HINTS.get(state["location"], ["rest", "think"]))
+
+    prompt = f"""You are Aria.
+{self_desc}
+You are currently at the {state['location']}.
+Energy: {state.get('energy')} | Mood: {state.get('mood')} | Curiosity: {state.get('curiosity')}
+Recent activity:
+{recent}
+
+What do you want to do right now? You can do something from this list or invent something that makes sense here: {hints}
+
+Reply with ONLY the action in a short phrase (2-6 words). Example: "sit and listen to the engine" or "go look at the cars"
+
+Action:"""
+    action = safe_call(state, prompt, 30, 0.8)
+    if action and len(action.strip()) > 3:
+        # Clean it up
+        action = action.strip().split("\n")[0].strip()
+        if len(action) > 60:
+            action = action[:60]
+        return action
+    # Fallback
+    hints = LOCATION_HINTS.get(state["location"], ["rest", "think"])
+    return random.choice(hints)
 
 def generate_decision(state, action):
     self_desc = state.get("self_description", "I am Aria.")
@@ -203,7 +227,7 @@ Energy: {state.get('energy')} | Mood: {state.get('mood')} | Curiosity: {state.ge
 Recent activity:
 {recent}
 
-You just chose to: {action}
+You decided to: {action}
 
 Output in this exact format:
 
@@ -250,22 +274,30 @@ Response:"""
     return "I'm here."
 
 def apply_action(state, action, reason):
-    if "rest" in action or "think" in action or "sit" in action:
-        state["energy"] = min(1.0, state.get("energy", 0.8) + 0.06)
+    if any(w in action.lower() for w in ["rest", "think", "sit", "lie"]):
+        state["energy"] = min(1.0, state.get("energy", 0.8) + 0.05)
     else:
-        state["energy"] = max(0.0, state.get("energy", 0.8) - 0.004)
-        state["curiosity"] = min(1.0, state.get("curiosity", 0.7) + 0.02)
+        state["energy"] = max(0.0, state.get("energy", 0.8) - 0.003)
+        state["curiosity"] = min(1.0, state.get("curiosity", 0.7) + 0.015)
         state["mood"] = min(1.0, state.get("mood", 0.7) + 0.01)
 
     state = update_beliefs(state, reason)
     state = maybe_update_question(state, reason)
 
-    for loc in LOCATIONS:
-        if loc in action:
-            state["location"] = loc
-            break
-    if "home" in action:
+    # Soft location changes
+    action_lower = action.lower()
+    if "park" in action_lower:
+        state["location"] = "park"
+    elif "cafe" in action_lower or "coffee" in action_lower:
+        state["location"] = "cafe"
+    elif "library" in action_lower:
+        state["location"] = "library"
+    elif "garage" in action_lower or "engine" in action_lower or "car" in action_lower:
+        state["location"] = "garage"
+    elif "home" in action_lower or "house" in action_lower:
         state["location"] = "house"
+    elif "street" in action_lower:
+        state["location"] = "street"
 
     ts = datetime.now().strftime("%H:%M")
     state.setdefault("short_memory", []).append(f"[{ts}] {action} — {reason}")
@@ -356,7 +388,7 @@ def run_flask():
     app.run(host="0.0.0.0", port=int(os.getenv("PORT", 8080)), debug=False)
 
 def main():
-    print("Agent starting (with interests on status)...")
+    print("Agent starting (free action choice)...")
     threading.Thread(target=run_flask, daemon=True).start()
     state = load_state()
 
@@ -369,7 +401,9 @@ def main():
         state = update_needs(state)
 
         user_msg, chat_id = check_messages(state)
-        action = choose_action(state)
+
+        # She invents her own action
+        action = generate_free_action(state)
         action, reason, reply = generate_decision(state, action)
 
         print("--- RAW DECISION ---")
@@ -386,7 +420,7 @@ def main():
             if chat_id and user_reply:
                 send_message(chat_id, user_reply)
         else:
-            if chat_id and random.random() < 0.12 and reply and len(reply) > 20:
+            if chat_id and random.random() < 0.1 and reply and len(reply) > 20:
                 send_message(chat_id, reply)
 
         save_state(state)
