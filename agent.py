@@ -8,20 +8,18 @@ from datetime import datetime, date
 from groq import Groq
 from flask import Flask, render_template_string
 
-# ====================== CONFIG ======================
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
-MODEL = "openai/gpt-oss-20b"   # or "openai/gpt-oss-120b" if it works
+MODEL = "openai/gpt-oss-20b"
 STATE_FILE = "agent_state.json"
-CYCLE_SECONDS = 120
+CYCLE_SECONDS = 80
 TELEGRAM_API = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
-DAILY_LIMIT = 80
+DAILY_LIMIT = 50
 
 client = Groq(api_key=GROQ_API_KEY)
 last_update_id = 0
 app = Flask(__name__)
 
-# ====================== WORLD ======================
 LOCATIONS = {
     "house": ["rest", "think", "look out the window", "read", "write in journal", "work on a hobby", "listen to music", "go to the park", "go to the cafe", "go to the library", "go to the garage"],
     "park": ["walk around", "sit on a bench", "people watch", "look at the sky", "explore a little", "go to the cafe", "go to the library", "go home"],
@@ -37,30 +35,16 @@ LOCATIONS = {
     "riverside": ["walk along the path", "sit by the water", "watch the water", "go home"]
 }
 
-# ====================== STATE ======================
 def default_state():
     return {
-        "name": "Aria",
-        "location": "house",
-        "energy": 0.85,
-        "hunger": 0.25,
-        "curiosity": 0.8,
-        "mood": 0.75,
-        "short_memory": [],
-        "inner_thoughts": [],
-        "creations": [],
-        "open_questions": [],
-        "long_memory": ["I get excited when I discover something new."],
-        "conversation_memory": [],
-        "interests": ["learning new things", "cars", "engines"],
-        "beliefs": [],
-        "hobbies": [{"name": "learning about cars and engines", "progress": 0}],
-        "last_action": "woke up",
-        "cycles": 0,
-        "chat_id": None,
+        "name": "Aria", "location": "house", "energy": 0.85, "hunger": 0.25,
+        "curiosity": 0.8, "mood": 0.75, "short_memory": [], "inner_thoughts": [],
+        "creations": [], "open_questions": [], "long_memory": ["I get excited when I discover something new."],
+        "conversation_memory": [], "interests": ["learning new things", "cars", "engines"],
+        "beliefs": [], "hobbies": [{"name": "learning about cars and engines", "progress": 0}],
+        "last_action": "woke up", "cycles": 0, "chat_id": None,
         "self_description": "I am Aria. I live in a small digital world and I am still figuring out who I am.",
-        "api_calls_today": 0,
-        "last_api_date": str(date.today())
+        "api_calls_today": 0, "last_api_date": str(date.today())
     }
 
 def load_state():
@@ -83,7 +67,6 @@ def reset_daily_counter(state):
         state["last_api_date"] = today
     return state
 
-# ====================== TELEGRAM ======================
 def get_updates():
     global last_update_id
     try:
@@ -116,21 +99,19 @@ def check_messages(state):
             return text, chat_id
     return None, state.get("chat_id")
 
-# ====================== NEEDS ======================
 def update_needs(state):
     state["energy"] = max(0.0, round(state.get("energy", 0.8) - 0.005, 2))
     state["hunger"] = min(1.0, round(state.get("hunger", 0.3) + 0.003, 2))
     state["curiosity"] = max(0.0, round(state.get("curiosity", 0.7) - 0.001, 2))
     return state
 
-# ====================== GROQ CALL ======================
 def can_call(state):
     state = reset_daily_counter(state)
     return state.get("api_calls_today", 0) < DAILY_LIMIT
 
-def safe_call(state, prompt, max_tokens=70, temp=0.7):
+def safe_call(state, prompt, max_tokens=50, temp=0.65):
     if not can_call(state):
-        print("Daily limit reached — skipping Groq call")
+        print("Daily limit reached")
         return None
     try:
         resp = client.chat.completions.create(
@@ -141,13 +122,13 @@ def safe_call(state, prompt, max_tokens=70, temp=0.7):
         )
         state["api_calls_today"] = state.get("api_calls_today", 0) + 1
         content = resp.choices[0].message.content
+        print(f"RAW MODEL: {repr(content)}")
         return content.strip() if content else None
     except Exception as e:
         print("Groq error:", e)
         state["api_calls_today"] = state.get("api_calls_today", 0) + 1
         return None
 
-# ====================== QUESTIONS & BELIEFS ======================
 def maybe_update_question(state, text):
     if not text or len(text) < 12:
         return state
@@ -203,92 +184,53 @@ def get_creations_html(state):
         html += f'<div style="background:#222;border-radius:8px;padding:10px;margin:8px 0;border-left:3px solid #a78bfa"><strong>[{c.get("time","")}] {c.get("action","")}</strong><br>{c.get("text","")}</div>'
     return html
 
-# ====================== CORE ======================
 def choose_action(state):
     actions = LOCATIONS.get(state["location"], ["rest", "think"])
     return random.choice(actions)
 
 def generate_reason(state, action):
-    if random.random() > 0.15 or not can_call(state):
+    if random.random() > 0.3 or not can_call(state):
         return "This feels right in the moment."
-    self_desc = state.get("self_description", "I am Aria.")
-    prompt = f"""You are Aria. {self_desc}
-You decided to: {action} at the {state['location']}.
+    prompt = f"""You are Aria. You chose to: {action}
+Location: {state['location']}
 Write one short personal reason.
 
 Reason:"""
-    reason = safe_call(state, prompt, 40, 0.75)
+    reason = safe_call(state, prompt, 35, 0.7)
     if reason and len(reason) > 8:
         return reason
     return "This feels right in the moment."
 
-def maybe_create(state, action, reason):
-    if random.random() > 0.08 or not can_call(state):
-        return state
-    prompt = f"""You are Aria. You just did: {action}. Reason: {reason}
-Write a short personal note (2-3 sentences).
-
-Note:"""
-    text = safe_call(state, prompt, 60, 0.8)
-    if text and len(text) > 15:
-        ts = datetime.now().strftime("%H:%M")
-        state.setdefault("creations", []).append({"time": ts, "action": action, "text": text})
-        state["creations"] = state["creations"][-10:]
-        state = maybe_update_question(state, text)
-    return state
-
-def reflect_on_self(state):
-    if random.random() > 0.05 or not can_call(state):
-        return state
-    recent = "\n".join(state.get("short_memory", [])[-3:])
-    prompt = f"""You are Aria reflecting.
-Current self: {state.get('self_description', 'I am Aria.')}
-Recent: {recent}
-Write a short self-update (1-2 sentences).
-
-Update:"""
-    update = safe_call(state, prompt, 50, 0.75)
-    if update and len(update) > 10:
-        state["self_description"] = update
-        state.setdefault("inner_thoughts", []).append(update)
-        state["inner_thoughts"] = state["inner_thoughts"][-5:]
-    return state
-
 def generate_reply(state, user_message):
     if not can_call(state):
-        return "I've used up my thinking time for today. I'll be able to talk more tomorrow."
-    recent = "\n".join(state.get("conversation_memory", [])[-4:])
-    self_desc = state.get("self_description", "I am Aria.")
-    prompt = f"""You are Aria.
-{self_desc}
-You are at the {state['location']}.
-Energy: {state.get('energy')} | Mood: {state.get('mood')}
+        return "I've used up my thinking time for today."
+    
+    prompt = f"""Aria is at the {state['location']}. User said: "{user_message}"
+Reply in one short natural sentence as Aria.
 
-Recent conversation:
-{recent}
-
-User said: "{user_message}"
-
-Reply naturally in 1-2 sentences as yourself.
-
-Response:"""
-    reply = safe_call(state, prompt, 70, 0.7)
-    if reply and len(reply.strip()) > 4:
+Reply:"""
+    reply = safe_call(state, prompt, 40, 0.55)
+    if reply and len(reply.strip()) > 3:
         return reply.strip()
+    
+    prompt2 = f"""User: {user_message}
+Aria:"""
+    reply2 = safe_call(state, prompt2, 30, 0.5)
+    if reply2 and len(reply2.strip()) > 3:
+        return reply2.strip()
+    
     return "I'm here."
 
 def apply_action(state, action, reason):
     if "rest" in action or "think" in action:
-        state["energy"] = min(1.0, state.get("energy", 0.8) + 0.1)
+        state["energy"] = min(1.0, state.get("energy", 0.8) + 0.08)
     else:
-        state["energy"] = max(0.0, state.get("energy", 0.8) - 0.006)
-        state["curiosity"] = min(1.0, state.get("curiosity", 0.7) + 0.025)
-        state["mood"] = min(1.0, state.get("mood", 0.7) + 0.015)
+        state["energy"] = max(0.0, state.get("energy", 0.8) - 0.005)
+        state["curiosity"] = min(1.0, state.get("curiosity", 0.7) + 0.02)
+        state["mood"] = min(1.0, state.get("mood", 0.7) + 0.01)
 
     state = update_beliefs(state, reason)
     state = maybe_update_question(state, reason)
-    state = maybe_create(state, action, reason)
-    state = reflect_on_self(state)
 
     for loc in LOCATIONS:
         if loc in action:
@@ -303,7 +245,6 @@ def apply_action(state, action, reason):
     state["last_action"] = action
     return state
 
-# ====================== STATUS PAGE ======================
 HTML_TEMPLATE = """
 <!DOCTYPE html>
 <html>
@@ -382,7 +323,7 @@ def run_flask():
     app.run(host="0.0.0.0", port=int(os.getenv("PORT", 8080)), debug=False)
 
 def main():
-    print("Agent starting (Groq + hard limit)...")
+    print("Agent starting (full logs)...")
     threading.Thread(target=run_flask, daemon=True).start()
     state = load_state()
 
@@ -395,6 +336,8 @@ def main():
         user_msg, chat_id = check_messages(state)
         action = choose_action(state)
         reason = generate_reason(state, action)
+        print(f"Action: {action}")
+        print(f"Reason: {reason}")
         state = apply_action(state, action, reason)
 
         reply = "none"
@@ -405,7 +348,7 @@ def main():
                 send_message(chat_id, reply)
 
         save_state(state)
-        print(f"Action: {action} | Loc: {state['location']} | API today: {state.get('api_calls_today', 0)}")
+        print(f"Loc: {state['location']} | Energy: {state.get('energy')} | Mood: {state.get('mood')} | API today: {state.get('api_calls_today', 0)}")
         time.sleep(CYCLE_SECONDS)
 
 if __name__ == "__main__":
