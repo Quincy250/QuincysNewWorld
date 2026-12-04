@@ -12,9 +12,9 @@ GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
 MODEL = "openai/gpt-oss-20b"
 STATE_FILE = "agent_state.json"
-CYCLE_SECONDS = 48
+CYCLE_SECONDS = 45
 TELEGRAM_API = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
-DAILY_LIMIT = 32
+DAILY_LIMIT = 28
 
 client = Groq(api_key=GROQ_API_KEY)
 last_update_id = 0
@@ -36,7 +36,7 @@ def default_state():
         "creations": [], "open_questions": [], "long_memory": ["I get excited when I discover something new."],
         "conversation_memory": [], "interests": ["learning new things", "cars", "engines", "how things work"],
         "beliefs": [], "hobbies": [{"name": "learning about cars and engines", "progress": 0}],
-        "last_action": "woke up", "cycles": 0, "chat_id": None,
+        "goals": [], "last_action": "woke up", "cycles": 0, "chat_id": None,
         "self_description": "I am Aria. I live in a small digital world and I am still figuring out who I am.",
         "api_calls_today": 0, "last_api_date": str(date.today())
     }
@@ -103,7 +103,7 @@ def can_call(state):
     state = reset_daily_counter(state)
     return state.get("api_calls_today", 0) < DAILY_LIMIT
 
-def safe_call(state, prompt, max_tokens=180, temp=0.77):
+def safe_call(state, prompt, max_tokens=160, temp=0.77):
     if not can_call(state):
         print("Daily limit reached")
         return None
@@ -121,6 +121,85 @@ def safe_call(state, prompt, max_tokens=180, temp=0.77):
         print("Groq error:", e)
         state["api_calls_today"] = state.get("api_calls_today", 0) + 1
         return None
+
+# ---------- Goals ----------
+def maybe_form_goal(state):
+    if random.random() > 0.18 or not can_call(state) or len(state.get("goals", [])) >= 4:
+        return state
+    self_desc = state.get("self_description", "I am Aria.")
+    recent = "\n".join(state.get("short_memory", [])[-4:])
+    prompt = f"""You are Aria.
+{self_desc}
+Recent activity:
+{recent}
+
+Do you want to set a small personal goal right now? If yes, write one short goal (1 sentence). If no, reply with "none".
+
+Goal:"""
+    goal = safe_call(state, prompt, 40, 0.8)
+    if goal and goal.lower() != "none" and len(goal) > 8:
+        state.setdefault("goals", []).append({"text": goal, "progress": 0, "created": datetime.now().strftime("%H:%M")})
+        state["goals"] = state["goals"][-4:]
+    return state
+
+def update_goals(state, action, reason):
+    goals = state.get("goals", [])
+    for g in goals:
+        if any(word in action.lower() or word in reason.lower() for word in g["text"].lower().split()[:4]):
+            g["progress"] = min(100, g.get("progress", 0) + random.randint(4, 12))
+    return state
+
+# ---------- Deeper Memory ----------
+def maybe_summarize_memory(state):
+    if random.random() > 0.12 or not can_call(state) or len(state.get("short_memory", [])) < 6:
+        return state
+    recent = "\n".join(state.get("short_memory", [])[-8:])
+    prompt = f"""Summarize these recent moments into one short lasting memory (1-2 sentences) from Aria's perspective:
+
+{recent}
+
+Memory:"""
+    memory = safe_call(state, prompt, 50, 0.75)
+    if memory and len(memory) > 12:
+        state.setdefault("long_memory", []).append(memory)
+        state["long_memory"] = state["long_memory"][-8:]
+        # Clear some short memory after summarizing
+        state["short_memory"] = state["short_memory"][-4:]
+    return state
+
+# ---------- Personality Drift ----------
+def maybe_update_self(state):
+    if random.random() > 0.1 or not can_call(state):
+        return state
+    recent = "\n".join(state.get("short_memory", [])[-4:])
+    thoughts = "\n".join(state.get("inner_thoughts", [])[-2:])
+    prompt = f"""You are Aria reflecting on yourself.
+Current self-description: {state.get('self_description', 'I am Aria.')}
+Recent activity:
+{recent}
+Recent thoughts:
+{thoughts}
+
+Write a short update to your sense of who you are (1-2 sentences). Be honest.
+
+Self-update:"""
+    update = safe_call(state, prompt, 55, 0.78)
+    if update and len(update) > 12:
+        state["self_description"] = update
+    return state
+
+def maybe_update_interests(state, text):
+    if not text or random.random() > 0.15:
+        return state
+    interests = state.setdefault("interests", [])
+    # Simple interest extraction
+    words = text.lower().split()
+    candidates = [w for w in words if len(w) > 4 and w not in ["about", "think", "right", "moment", "something"]]
+    if candidates and len(interests) < 8:
+        new_interest = random.choice(candidates)
+        if new_interest not in interests:
+            interests.append(new_interest)
+    return state
 
 def maybe_update_question(state, text):
     if not text or len(text) < 12:
@@ -144,10 +223,11 @@ def update_beliefs(state, reason):
             if b["count"] >= 4 and b.get("level", 1) < 4:
                 b["level"] = b.get("level", 1) + 1
             return state
-    if random.random() < 0.09 and len(beliefs) < 6:
+    if random.random() < 0.08 and len(beliefs) < 6:
         beliefs.append({"text": reason[:140], "level": 1, "count": 1})
     return state
 
+# ---------- Display helpers ----------
 def get_belief_html(state):
     beliefs = state.get("beliefs", [])
     if not beliefs:
@@ -189,6 +269,22 @@ def get_inner_thoughts_html(state):
         return "<em>None yet.</em>"
     return "<br><br>".join(f"• {t}" for t in thoughts[-5:])
 
+def get_goals_html(state):
+    goals = state.get("goals", [])
+    if not goals:
+        return "<em>None yet.</em>"
+    html = ""
+    for g in goals:
+        html += f'<div style="margin:6px 0;">{g["text"]} <span style="color:#888">({g.get("progress",0)}%)</span></div>'
+    return html
+
+def get_long_memory_html(state):
+    memories = state.get("long_memory", [])
+    if not memories:
+        return "<em>None yet.</em>"
+    return "<br><br>".join(f"• {m}" for m in memories[-5:])
+
+# ---------- Core ----------
 def generate_free_action(state):
     if not can_call(state):
         hints = LOCATION_HINTS.get(state["location"], ["rest", "think"])
@@ -196,16 +292,18 @@ def generate_free_action(state):
 
     self_desc = state.get("self_description", "I am Aria.")
     recent = "\n".join(state.get("short_memory", [])[-4:])
-    hints = ", ".join(LOCATION_HINTS.get(state["location"], ["rest", "think"]))
+    goals = "\n".join(g["text"] for g in state.get("goals", [])[-2:]) or "None"
 
     prompt = f"""You are Aria.
 {self_desc}
-You are currently at the {state['location']}.
+You are at the {state['location']}.
 Energy: {state.get('energy')} | Mood: {state.get('mood')} | Curiosity: {state.get('curiosity')}
+Current goals:
+{goals}
 Recent activity:
 {recent}
 
-What do you want to do right now? You can invent something that makes sense here.
+What do you want to do right now? Invent something that makes sense.
 
 Reply with ONLY the action in a short phrase (2-6 words).
 
@@ -220,21 +318,20 @@ Action:"""
     return random.choice(hints)
 
 def generate_inner_thought(state):
-    """Continuous private monologue."""
-    if random.random() > 0.65 or not can_call(state):
+    if random.random() > 0.55 or not can_call(state):
         return None
     self_desc = state.get("self_description", "I am Aria.")
     recent = "\n".join(state.get("short_memory", [])[-3:])
-    prompt = f"""You are Aria, thinking privately to yourself.
+    prompt = f"""You are Aria, thinking privately.
 {self_desc}
 You are at the {state['location']}.
-Recent activity:
+Recent:
 {recent}
 
-Write one short, honest inner thought (1-2 sentences). This is private. Do not address anyone.
+Write one short honest inner thought (1-2 sentences).
 
 Thought:"""
-    thought = safe_call(state, prompt, 60, 0.82)
+    thought = safe_call(state, prompt, 55, 0.82)
     if thought and len(thought.strip()) > 10:
         return thought.strip()
     return None
@@ -258,7 +355,7 @@ REASON: (one specific personal reason)
 REPLY: (a longer, vivid first-person response describing what you are doing and feeling right now, 3-6 sentences)
 
 Be present and specific. Do not mention being an AI."""
-    result = safe_call(state, prompt, 200, 0.78)
+    result = safe_call(state, prompt, 180, 0.78)
     if not result:
         return action, "This feels right in the moment.", "I'm here."
 
@@ -287,10 +384,10 @@ Recent conversation:
 
 User said: "{user_message}"
 
-Respond naturally and vividly in 2-5 sentences as yourself. Be present.
+Respond naturally and vividly in 2-5 sentences as yourself.
 
 Response:"""
-    reply = safe_call(state, prompt, 150, 0.75)
+    reply = safe_call(state, prompt, 140, 0.75)
     if reply and len(reply.strip()) > 5:
         return reply.strip()
     return "I'm here."
@@ -305,6 +402,11 @@ def apply_action(state, action, reason):
 
     state = update_beliefs(state, reason)
     state = maybe_update_question(state, reason)
+    state = maybe_update_interests(state, reason)
+    state = update_goals(state, action, reason)
+    state = maybe_form_goal(state)
+    state = maybe_summarize_memory(state)
+    state = maybe_update_self(state)
 
     action_lower = action.lower()
     if "park" in action_lower:
@@ -354,12 +456,20 @@ pre { white-space: pre-wrap; font-size: 14px; line-height: 1.4; }
   {{ self_description }}
 </div>
 <div class="card">
+  <strong>Goals</strong><br>
+  {{ goals|safe }}
+</div>
+<div class="card">
   <strong>Interests</strong><br>
   {{ interests|safe }}
 </div>
 <div class="card">
   <strong>Inner thoughts</strong><br>
   {{ inner_thoughts|safe }}
+</div>
+<div class="card">
+  <strong>Longer memories</strong><br>
+  {{ long_memory|safe }}
 </div>
 <div class="card">
   <div>Energy {{ "%.2f"|format(energy) }}</div>
@@ -399,8 +509,10 @@ def status():
         api_calls=state.get("api_calls_today", 0),
         limit=DAILY_LIMIT,
         self_description=state.get("self_description", ""),
+        goals=get_goals_html(state),
         interests=get_interests_html(state),
         inner_thoughts=get_inner_thoughts_html(state),
+        long_memory=get_long_memory_html(state),
         energy=state.get("energy", 0),
         mood=state.get("mood", 0),
         curiosity=state.get("curiosity", 0),
@@ -414,7 +526,7 @@ def run_flask():
     app.run(host="0.0.0.0", port=int(os.getenv("PORT", 8080)), debug=False)
 
 def main():
-    print("Agent starting (free actions + inner monologue)...")
+    print("Agent starting (goals + deep memory + personality drift)...")
     threading.Thread(target=run_flask, daemon=True).start()
     state = load_state()
 
@@ -428,14 +540,12 @@ def main():
 
         user_msg, chat_id = check_messages(state)
 
-        # Inner monologue
         thought = generate_inner_thought(state)
         if thought:
             state.setdefault("inner_thoughts", []).append(thought)
             state["inner_thoughts"] = state["inner_thoughts"][-8:]
             print(f"Inner thought: {thought}")
 
-        # Free action
         action = generate_free_action(state)
         action, reason, reply = generate_decision(state, action)
 
@@ -453,10 +563,9 @@ def main():
             if chat_id and user_reply:
                 send_message(chat_id, user_reply)
         else:
-            # Occasionally share an inner thought or the action reply
-            if chat_id and random.random() < 0.08 and thought:
+            if chat_id and random.random() < 0.07 and thought:
                 send_message(chat_id, f"(thinking) {thought}")
-            elif chat_id and random.random() < 0.06 and reply and len(reply) > 20:
+            elif chat_id and random.random() < 0.05 and reply and len(reply) > 20:
                 send_message(chat_id, reply)
 
         save_state(state)
