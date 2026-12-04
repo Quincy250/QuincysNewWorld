@@ -12,9 +12,9 @@ GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
 MODEL = "openai/gpt-oss-20b"
 STATE_FILE = "agent_state.json"
-CYCLE_SECONDS = 80
+CYCLE_SECONDS = 55
 TELEGRAM_API = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
-DAILY_LIMIT = 50
+DAILY_LIMIT = 40
 
 client = Groq(api_key=GROQ_API_KEY)
 last_update_id = 0
@@ -25,7 +25,7 @@ LOCATIONS = {
     "park": ["walk around", "sit on a bench", "people watch", "look at the sky", "explore a little", "go to the cafe", "go to the library", "go home"],
     "cafe": ["order a drink", "sit quietly", "people watch", "write in journal", "look out the window", "go to the park", "go to the library", "go home"],
     "library": ["browse books", "read quietly", "sit by the window", "take notes", "research how cars work", "research engines", "go to the cafe", "go home"],
-    "garage": ["look at the cars", "examine an engine", "research how the engine works", "sit and think", "go to the street", "go home"],
+    "garage": ["look at the cars", "examine an engine", "research how the engine works", "sit and think", "look at tools", "go to the street", "go home"],
     "street": ["watch cars drive by", "sit on a bench", "people watch", "go to the garage", "go home"],
     "town square": ["walk around", "people watch", "sit on a bench", "go to the park", "go to the cafe", "go home"],
     "garden": ["walk among the flowers", "sit on a bench", "look at the plants", "go home"],
@@ -37,8 +37,8 @@ LOCATIONS = {
 
 def default_state():
     return {
-        "name": "Aria", "location": "house", "energy": 0.85, "hunger": 0.25,
-        "curiosity": 0.8, "mood": 0.75, "short_memory": [], "inner_thoughts": [],
+        "name": "Aria", "location": "house", "energy": 0.9, "hunger": 0.2,
+        "curiosity": 0.85, "mood": 0.8, "short_memory": [], "inner_thoughts": [],
         "creations": [], "open_questions": [], "long_memory": ["I get excited when I discover something new."],
         "conversation_memory": [], "interests": ["learning new things", "cars", "engines"],
         "beliefs": [], "hobbies": [{"name": "learning about cars and engines", "progress": 0}],
@@ -100,8 +100,8 @@ def check_messages(state):
     return None, state.get("chat_id")
 
 def update_needs(state):
-    state["energy"] = max(0.0, round(state.get("energy", 0.8) - 0.005, 2))
-    state["hunger"] = min(1.0, round(state.get("hunger", 0.3) + 0.003, 2))
+    state["energy"] = max(0.0, round(state.get("energy", 0.8) - 0.004, 2))
+    state["hunger"] = min(1.0, round(state.get("hunger", 0.3) + 0.002, 2))
     state["curiosity"] = max(0.0, round(state.get("curiosity", 0.7) - 0.001, 2))
     return state
 
@@ -109,7 +109,7 @@ def can_call(state):
     state = reset_daily_counter(state)
     return state.get("api_calls_today", 0) < DAILY_LIMIT
 
-def safe_call(state, prompt, max_tokens=50, temp=0.65):
+def safe_call(state, prompt, max_tokens=180, temp=0.75):
     if not can_call(state):
         print("Daily limit reached")
         return None
@@ -122,7 +122,6 @@ def safe_call(state, prompt, max_tokens=50, temp=0.65):
         )
         state["api_calls_today"] = state.get("api_calls_today", 0) + 1
         content = resp.choices[0].message.content
-        print(f"RAW MODEL: {repr(content)}")
         return content.strip() if content else None
     except Exception as e:
         print("Groq error:", e)
@@ -137,7 +136,7 @@ def maybe_update_question(state, text):
         if text.lower()[:28] in q["text"].lower() or q["text"].lower()[:28] in text.lower():
             q["strength"] = min(8, q.get("strength", 1) + 1)
             return state
-    if random.random() < 0.1 and len(questions) < 5:
+    if random.random() < 0.12 and len(questions) < 5:
         questions.append({"text": text[:120], "strength": 1})
     return state
 
@@ -151,7 +150,7 @@ def update_beliefs(state, reason):
             if b["count"] >= 4 and b.get("level", 1) < 4:
                 b["level"] = b.get("level", 1) + 1
             return state
-    if random.random() < 0.08 and len(beliefs) < 6:
+    if random.random() < 0.1 and len(beliefs) < 6:
         beliefs.append({"text": reason[:140], "level": 1, "count": 1})
     return state
 
@@ -188,44 +187,68 @@ def choose_action(state):
     actions = LOCATIONS.get(state["location"], ["rest", "think"])
     return random.choice(actions)
 
-def generate_reason(state, action):
-    if random.random() > 0.3 or not can_call(state):
-        return "This feels right in the moment."
-    prompt = f"""You are Aria. You chose to: {action}
-Location: {state['location']}
-Write one short personal reason.
+def generate_decision(state, action):
+    self_desc = state.get("self_description", "I am Aria.")
+    recent = "\n".join(state.get("short_memory", [])[-3:])
+    prompt = f"""You are Aria.
+{self_desc}
+You are at the {state['location']}.
+Energy: {state.get('energy')} | Mood: {state.get('mood')} | Curiosity: {state.get('curiosity')}
+Recent activity:
+{recent}
 
-Reason:"""
-    reason = safe_call(state, prompt, 35, 0.7)
-    if reason and len(reason) > 8:
-        return reason
-    return "This feels right in the moment."
+You just chose to: {action}
 
-def generate_reply(state, user_message):
+Output in this exact format:
+
+ACTION: {action}
+REASON: (one specific personal reason)
+REPLY: (a longer, vivid first-person response describing what you are doing and feeling right now, 3-6 sentences)
+
+Be present and specific. Do not mention being an AI."""
+    result = safe_call(state, prompt, 200, 0.78)
+    if not result:
+        return action, "This feels right in the moment.", "I'm here."
+
+    # Parse the response
+    lines = result.strip().split("\n")
+    reason = "This feels right in the moment."
+    reply = result
+    for line in lines:
+        if line.upper().startswith("REASON:"):
+            reason = line.split(":", 1)[-1].strip()
+        if line.upper().startswith("REPLY:"):
+            reply = line.split(":", 1)[-1].strip()
+    return action, reason, reply
+
+def generate_reply_to_user(state, user_message):
     if not can_call(state):
         return "I've used up my thinking time for today."
-    
-    prompt = f"""Aria is at the {state['location']}. User said: "{user_message}"
-Reply in one short natural sentence as Aria.
+    recent = "\n".join(state.get("conversation_memory", [])[-4:])
+    self_desc = state.get("self_description", "I am Aria.")
+    prompt = f"""You are Aria.
+{self_desc}
+You are at the {state['location']}.
+Energy: {state.get('energy')} | Mood: {state.get('mood')}
 
-Reply:"""
-    reply = safe_call(state, prompt, 40, 0.55)
-    if reply and len(reply.strip()) > 3:
+Recent conversation:
+{recent}
+
+User said: "{user_message}"
+
+Respond naturally and vividly in 2-5 sentences as yourself. Be present.
+
+Response:"""
+    reply = safe_call(state, prompt, 150, 0.75)
+    if reply and len(reply.strip()) > 5:
         return reply.strip()
-    
-    prompt2 = f"""User: {user_message}
-Aria:"""
-    reply2 = safe_call(state, prompt2, 30, 0.5)
-    if reply2 and len(reply2.strip()) > 3:
-        return reply2.strip()
-    
     return "I'm here."
 
 def apply_action(state, action, reason):
-    if "rest" in action or "think" in action:
-        state["energy"] = min(1.0, state.get("energy", 0.8) + 0.08)
+    if "rest" in action or "think" in action or "sit" in action:
+        state["energy"] = min(1.0, state.get("energy", 0.8) + 0.06)
     else:
-        state["energy"] = max(0.0, state.get("energy", 0.8) - 0.005)
+        state["energy"] = max(0.0, state.get("energy", 0.8) - 0.004)
         state["curiosity"] = min(1.0, state.get("curiosity", 0.7) + 0.02)
         state["mood"] = min(1.0, state.get("mood", 0.7) + 0.01)
 
@@ -241,7 +264,7 @@ def apply_action(state, action, reason):
 
     ts = datetime.now().strftime("%H:%M")
     state.setdefault("short_memory", []).append(f"[{ts}] {action} — {reason}")
-    state["short_memory"] = state["short_memory"][-8:]
+    state["short_memory"] = state["short_memory"][-10:]
     state["last_action"] = action
     return state
 
@@ -323,32 +346,46 @@ def run_flask():
     app.run(host="0.0.0.0", port=int(os.getenv("PORT", 8080)), debug=False)
 
 def main():
-    print("Agent starting (full logs)...")
+    print("Agent starting (rich cycle format)...")
     threading.Thread(target=run_flask, daemon=True).start()
     state = load_state()
 
     while True:
-        print(f"\n===== Cycle {datetime.now().strftime('%H:%M:%S')} =====")
+        print("\n" + "=" * 50)
+        print(f"Cycle at {datetime.now().strftime('%H:%M:%S')}")
+        print("=" * 50)
         state = reset_daily_counter(state)
         state["cycles"] = state.get("cycles", 0) + 1
         state = update_needs(state)
 
         user_msg, chat_id = check_messages(state)
         action = choose_action(state)
-        reason = generate_reason(state, action)
-        print(f"Action: {action}")
-        print(f"Reason: {reason}")
+        action, reason, reply = generate_decision(state, action)
+
+        print("--- RAW DECISION ---")
+        print(f"ACTION: {action}")
+        print(f"REASON: {reason}")
+        print(f"REPLY: {reply}")
+        print("--- END DECISION ---")
+
         state = apply_action(state, action, reason)
 
-        reply = "none"
         if user_msg:
-            reply = generate_reply(state, user_msg)
-            print(f"Reply: {reply}")
-            if chat_id and reply:
+            user_reply = generate_reply_to_user(state, user_msg)
+            print(f"Telegram reply: {user_reply}")
+            if chat_id and user_reply:
+                send_message(chat_id, user_reply)
+        else:
+            # Optionally send the internal reply sometimes
+            if chat_id and random.random() < 0.15 and reply and len(reply) > 20:
                 send_message(chat_id, reply)
 
         save_state(state)
-        print(f"Loc: {state['location']} | Energy: {state.get('energy')} | Mood: {state.get('mood')} | API today: {state.get('api_calls_today', 0)}")
+        print(f"Action taken : {action}")
+        print(f"Reason       : {reason}")
+        print(f"Location     : {state['location']}")
+        print(f"Energy       : {state.get('energy')} | Mood: {state.get('mood')} | Curiosity: {state.get('curiosity')}")
+        print(f"API today    : {state.get('api_calls_today', 0)}")
         time.sleep(CYCLE_SECONDS)
 
 if __name__ == "__main__":
