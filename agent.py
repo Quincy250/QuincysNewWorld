@@ -5,19 +5,19 @@ import requests
 import threading
 import random
 from datetime import datetime, date
-from google import genai
+from groq import Groq
 from flask import Flask, render_template_string
 
 # ====================== CONFIG ======================
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
-MODEL_NAME = "gemini-3.8-flash"
+MODEL = "openai/gpt-oss-20b"   # or "openai/gpt-oss-120b" if it works
 STATE_FILE = "agent_state.json"
 CYCLE_SECONDS = 120
 TELEGRAM_API = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
-DAILY_LIMIT = 15   # stay under the free tier
+DAILY_LIMIT = 80
 
-client = genai.Client(api_key=GEMINI_API_KEY)
+client = Groq(api_key=GROQ_API_KEY)
 last_update_id = 0
 app = Flask(__name__)
 
@@ -123,29 +123,28 @@ def update_needs(state):
     state["curiosity"] = max(0.0, round(state.get("curiosity", 0.7) - 0.001, 2))
     return state
 
-# ====================== GEMINI CALL WITH LIMIT ======================
-def can_call_api(state):
+# ====================== GROQ CALL ======================
+def can_call(state):
     state = reset_daily_counter(state)
     return state.get("api_calls_today", 0) < DAILY_LIMIT
 
-def safe_call(state, prompt, max_tokens=80, temp=0.7):
-    if not can_call_api(state):
-        print("Daily API limit reached, skipping call")
+def safe_call(state, prompt, max_tokens=70, temp=0.7):
+    if not can_call(state):
+        print("Daily limit reached — skipping Groq call")
         return None
     try:
-        response = client.models.generate_content(
-            model=MODEL_NAME,
-            contents=prompt,
-            config={
-                "max_output_tokens": max_tokens,
-                "temperature": temp
-            }
+        resp = client.chat.completions.create(
+            model=MODEL,
+            messages=[{"role": "user", "content": prompt}],
+            temperature=temp,
+            max_tokens=max_tokens
         )
         state["api_calls_today"] = state.get("api_calls_today", 0) + 1
-        text = response.text.strip() if response.text else None
-        return text if text and len(text) > 4 else None
+        content = resp.choices[0].message.content
+        return content.strip() if content else None
     except Exception as e:
-        print("Gemini error:", e)
+        print("Groq error:", e)
+        state["api_calls_today"] = state.get("api_calls_today", 0) + 1
         return None
 
 # ====================== QUESTIONS & BELIEFS ======================
@@ -210,8 +209,7 @@ def choose_action(state):
     return random.choice(actions)
 
 def generate_reason(state, action):
-    # Almost never call the model for reasons
-    if random.random() > 0.08 or not can_call_api(state):
+    if random.random() > 0.15 or not can_call(state):
         return "This feels right in the moment."
     self_desc = state.get("self_description", "I am Aria.")
     prompt = f"""You are Aria. {self_desc}
@@ -219,13 +217,13 @@ You decided to: {action} at the {state['location']}.
 Write one short personal reason.
 
 Reason:"""
-    reason = safe_call(state, prompt, 35, 0.75)
-    if reason:
+    reason = safe_call(state, prompt, 40, 0.75)
+    if reason and len(reason) > 8:
         return reason
     return "This feels right in the moment."
 
 def maybe_create(state, action, reason):
-    if random.random() > 0.06 or not can_call_api(state):
+    if random.random() > 0.08 or not can_call(state):
         return state
     prompt = f"""You are Aria. You just did: {action}. Reason: {reason}
 Write a short personal note (2-3 sentences).
@@ -240,7 +238,7 @@ Note:"""
     return state
 
 def reflect_on_self(state):
-    if random.random() > 0.04 or not can_call_api(state):
+    if random.random() > 0.05 or not can_call(state):
         return state
     recent = "\n".join(state.get("short_memory", [])[-3:])
     prompt = f"""You are Aria reflecting.
@@ -249,7 +247,7 @@ Recent: {recent}
 Write a short self-update (1-2 sentences).
 
 Update:"""
-    update = safe_call(state, prompt, 45, 0.75)
+    update = safe_call(state, prompt, 50, 0.75)
     if update and len(update) > 10:
         state["self_description"] = update
         state.setdefault("inner_thoughts", []).append(update)
@@ -257,7 +255,7 @@ Update:"""
     return state
 
 def generate_reply(state, user_message):
-    if not can_call_api(state):
+    if not can_call(state):
         return "I've used up my thinking time for today. I'll be able to talk more tomorrow."
     recent = "\n".join(state.get("conversation_memory", [])[-4:])
     self_desc = state.get("self_description", "I am Aria.")
@@ -275,8 +273,8 @@ Reply naturally in 1-2 sentences as yourself.
 
 Response:"""
     reply = safe_call(state, prompt, 70, 0.7)
-    if reply:
-        return reply
+    if reply and len(reply.strip()) > 4:
+        return reply.strip()
     return "I'm here."
 
 def apply_action(state, action, reason):
@@ -384,7 +382,7 @@ def run_flask():
     app.run(host="0.0.0.0", port=int(os.getenv("PORT", 8080)), debug=False)
 
 def main():
-    print("Agent starting (daily limit protected)...")
+    print("Agent starting (Groq + hard limit)...")
     threading.Thread(target=run_flask, daemon=True).start()
     state = load_state()
 
