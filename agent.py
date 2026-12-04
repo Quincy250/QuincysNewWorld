@@ -40,7 +40,7 @@ def default_state():
         "name": "Aria", "location": "house", "energy": 0.9, "hunger": 0.2,
         "curiosity": 0.85, "mood": 0.8, "short_memory": [], "inner_thoughts": [],
         "creations": [], "open_questions": [], "long_memory": ["I get excited when I discover something new."],
-        "conversation_memory": [], "interests": ["learning new things", "cars", "engines"],
+        "conversation_memory": [], "interests": ["learning new things", "cars", "engines", "how things work"],
         "beliefs": [], "hobbies": [{"name": "learning about cars and engines", "progress": 0}],
         "last_action": "woke up", "cycles": 0, "chat_id": None,
         "self_description": "I am Aria. I live in a small digital world and I am still figuring out who I am.",
@@ -183,6 +183,12 @@ def get_creations_html(state):
         html += f'<div style="background:#222;border-radius:8px;padding:10px;margin:8px 0;border-left:3px solid #a78bfa"><strong>[{c.get("time","")}] {c.get("action","")}</strong><br>{c.get("text","")}</div>'
     return html
 
+def get_interests_html(state):
+    interests = state.get("interests", [])
+    if not interests:
+        return "<em>None yet.</em>"
+    return "<br>".join(f"• {i}" for i in interests)
+
 def choose_action(state):
     actions = LOCATIONS.get(state["location"], ["rest", "think"])
     return random.choice(actions)
@@ -210,7 +216,6 @@ Be present and specific. Do not mention being an AI."""
     if not result:
         return action, "This feels right in the moment.", "I'm here."
 
-    # Parse the response
     lines = result.strip().split("\n")
     reason = "This feels right in the moment."
     reply = result
@@ -296,6 +301,10 @@ pre { white-space: pre-wrap; font-size: 14px; line-height: 1.4; }
   {{ self_description }}
 </div>
 <div class="card">
+  <strong>Interests</strong><br>
+  {{ interests|safe }}
+</div>
+<div class="card">
   <div>Energy {{ "%.2f"|format(energy) }}</div>
   <div class="bar"><div class="fill" style="width:{{ energy*100 }}%; background:#4ade80"></div></div>
   <div>Mood {{ "%.2f"|format(mood) }}</div>
@@ -333,6 +342,7 @@ def status():
         api_calls=state.get("api_calls_today", 0),
         limit=DAILY_LIMIT,
         self_description=state.get("self_description", ""),
+        interests=get_interests_html(state),
         energy=state.get("energy", 0),
         mood=state.get("mood", 0),
         curiosity=state.get("curiosity", 0),
@@ -346,7 +356,7 @@ def run_flask():
     app.run(host="0.0.0.0", port=int(os.getenv("PORT", 8080)), debug=False)
 
 def main():
-    print("Agent starting (rich cycle format)...")
+    print("Agent starting (with interests on status)...")
     threading.Thread(target=run_flask, daemon=True).start()
     state = load_state()
 
@@ -376,8 +386,7 @@ def main():
             if chat_id and user_reply:
                 send_message(chat_id, user_reply)
         else:
-            # Optionally send the internal reply sometimes
-            if chat_id and random.random() < 0.15 and reply and len(reply) > 20:
+            if chat_id and random.random() < 0.12 and reply and len(reply) > 20:
                 send_message(chat_id, reply)
 
         save_state(state)
