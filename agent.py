@@ -21,6 +21,9 @@ client = Groq(api_key=GROQ_API_KEY)
 last_update_id = 0
 app = Flask(__name__)
 
+is_paused = False
+pause_lock = threading.Lock()
+
 LOCATION_HINTS = {
     "house": ["rest", "think", "look out the window", "read", "write in journal", "go to the park", "go to the garage"],
     "park": ["walk around", "sit on a bench", "people watch", "go to the cafe", "go home"],
@@ -40,7 +43,8 @@ def default_state():
         "goals": [], "search_results": [], "discoveries": [], "evolving_interests": [],
         "last_action": "woke up", "cycles": 0, "chat_id": None,
         "self_description": "I am Aria. I live in a small digital world and I am still figuring out who I am.",
-        "api_calls_today": 0, "last_api_date": str(date.today())
+        "api_calls_today": 0, "last_api_date": str(date.today()),
+        "paused": False
     }
 
 def load_state():
@@ -80,14 +84,33 @@ def send_message(chat_id, text):
         pass
 
 def check_messages(state):
+    global is_paused
     updates = get_updates()
     global last_update_id
     for update in updates:
         last_update_id = update["update_id"]
         if "message" in update and "text" in update["message"]:
             chat_id = update["message"]["chat"]["id"]
-            text = update["message"]["text"].strip()
+            text = update["message"]["text"].strip().lower()
             state["chat_id"] = chat_id
+            
+            if text == "pause":
+                with pause_lock:
+                    is_paused = True
+                    state["paused"] = True
+                send_message(chat_id, "Paused. I'll wait until you say start.")
+                return None, chat_id
+            elif text == "start":
+                with pause_lock:
+                    is_paused = False
+                    state["paused"] = False
+                send_message(chat_id, "Starting again.")
+                return None, chat_id
+            elif text == "status":
+                status_text = "Paused." if is_paused else "Running."
+                send_message(chat_id, f"Status: {status_text}")
+                return None, chat_id
+            
             ts = datetime.now().strftime("%H:%M")
             state.setdefault("conversation_memory", []).append(f"[{ts}] User: {text}")
             state["conversation_memory"] = state["conversation_memory"][-8:]
@@ -123,6 +146,63 @@ def safe_call(state, prompt, max_tokens=140, temp=0.76):
         print("Groq error:", e)
         state["api_calls_today"] = state.get("api_calls_today", 0) + 1
         return None
+
+def generate_fallback_reason(state, action):
+    energy = state.get("energy", 0.8)
+    mood = state.get("mood", 0.7)
+    curiosity = state.get("curiosity", 0.7)
+    interests = state.get("interests", []) + state.get("evolving_interests", [])
+    
+    reasons = []
+    
+    if "rest" in action or "sit" in action or "think" in action:
+        reasons = [
+            "My thoughts feel full and I want a quiet moment to sort them.",
+            "I need a little space to let things settle.",
+            "Something about this moment feels like it needs stillness.",
+            "I want to sit with what I've been noticing lately.",
+        ]
+    elif "watch" in action or "people" in action:
+        reasons = [
+            "I like noticing small things about how people move.",
+            "Watching others makes my own thoughts feel lighter.",
+            "There's something calming about just observing for a bit.",
+        ]
+    elif "engine" in action or "car" in action or "garage" in action:
+        reasons = [
+            "I keep wondering how the pieces actually fit together.",
+            "Something about machines still pulls at my curiosity.",
+            "I want to look at it more closely instead of just thinking about it.",
+        ]
+    elif energy < 0.5:
+        reasons = [
+            "I'm feeling a bit low on energy and this seems easier.",
+            "I don't have much drive right now, so this feels manageable.",
+        ]
+    elif curiosity > 0.75:
+        reasons = [
+            "My curiosity is high and this feels like a way to feed it.",
+            "I want to see what happens if I just try this.",
+            "Something about this keeps pulling my attention.",
+        ]
+    elif mood > 0.8:
+        reasons = [
+            "I'm in a good mood and this feels light and right.",
+            "This matches how I'm feeling right now.",
+        ]
+    else:
+        reasons = [
+            "It feels like the natural next thing to do.",
+            "Something about this place and moment points me here.",
+            "I don't have a big reason, it just feels okay.",
+            "This seems like a small way to stay present.",
+        ]
+    
+    if interests and random.random() < 0.3:
+        interest = random.choice(interests)
+        reasons.append(f"It connects a little to my interest in {interest}.")
+    
+    return random.choice(reasons)
 
 def web_search(query, num_results=4):
     try:
@@ -169,14 +249,12 @@ def maybe_search(state):
         state["inner_thoughts"] = state["inner_thoughts"][-8:]
         state["curiosity"] = min(1.0, state.get("curiosity", 0.7) + 0.035)
         
-        # Evolve interests from discoveries
         if random.random() < 0.4:
             new_interest = query.lower().split()[0] if query else "discovery"
             evolving = state.setdefault("evolving_interests", [])
             if new_interest not in evolving and len(evolving) < 6:
                 evolving.append(new_interest)
         
-        # Form a goal from the discovery
         if random.random() < 0.3 and len(state.get("goals", [])) < 3:
             goal = f"Learn more about {query}"
             state.setdefault("goals", []).append({"text": goal, "progress": 0, "created": datetime.now().strftime("%H:%M")})
@@ -416,6 +494,10 @@ Thought:"""
     return None
 
 def generate_decision(state, action):
+    if not can_call(state):
+        reason = generate_fallback_reason(state, action)
+        return action, reason, "I'm here."
+
     self_desc = state.get("self_description", "I am Aria.")
     recent = "\n".join(state.get("short_memory", [])[-3:])
     prompt = f"""You are Aria.
@@ -436,10 +518,11 @@ REPLY: (3-5 sentences describing what you are doing and feeling, in first person
 Be vivid and specific. Do not mention being an AI."""
     result = safe_call(state, prompt, 160, 0.76)
     if not result:
-        return action, "This feels right in the moment.", "I'm here."
+        reason = generate_fallback_reason(state, action)
+        return action, reason, "I'm here."
 
     lines = result.strip().split("\n")
-    reason = "This feels right in the moment."
+    reason = generate_fallback_reason(state, action)
     reply = result
     for line in lines:
         if line.upper().startswith("REASON:"):
@@ -529,7 +612,8 @@ pre { white-space: pre-wrap; font-size: 14px; line-height: 1.4; }
 <div class="card">
   <strong>Location:</strong> {{ location }}<br>
   <strong>Last action:</strong> {{ last_action }}<br>
-  <strong>API calls today:</strong> {{ api_calls }} / {{ limit }}
+  <strong>API calls today:</strong> {{ api_calls }} / {{ limit }}<br>
+  <strong>Status:</strong> {{ paused_status }}
 </div>
 <div class="card">
   <strong>Self</strong><br>
@@ -590,12 +674,14 @@ pre { white-space: pre-wrap; font-size: 14px; line-height: 1.4; }
 @app.route("/")
 def status():
     state = load_state()
+    paused_status = "Paused" if is_paused else "Running"
     return render_template_string(HTML_TEMPLATE,
         name=state.get("name", "Aria"),
         location=state.get("location", "?"),
         last_action=state.get("last_action", ""),
         api_calls=state.get("api_calls_today", 0),
         limit=DAILY_LIMIT,
+        paused_status=paused_status,
         self_description=state.get("self_description", ""),
         goals=get_goals_html(state),
         interests=get_interests_html(state),
@@ -616,15 +702,38 @@ def run_flask():
     app.run(host="0.0.0.0", port=int(os.getenv("PORT", 8080)), debug=False)
 
 def main():
-    print("Agent starting (evolving interests)...")
+    global is_paused
+    print("Agent starting (auto-pause at limit)...")
     threading.Thread(target=run_flask, daemon=True).start()
     state = load_state()
+    is_paused = state.get("paused", False)
 
     while True:
         print("\n" + "=" * 50)
         print(f"Cycle at {datetime.now().strftime('%H:%M:%S')}")
         print("=" * 50)
+        
+        with pause_lock:
+            currently_paused = is_paused
+        
+        if currently_paused:
+            print("Paused. Waiting...")
+            time.sleep(15)
+            continue
+        
         state = reset_daily_counter(state)
+        
+        # Auto-pause when daily limit is reached
+        if not can_call(state):
+            print("Daily limit reached — auto-pausing for the night.")
+            with pause_lock:
+                is_paused = True
+                state["paused"] = True
+            if state.get("chat_id"):
+                send_message(state["chat_id"], "I've used up my thinking time for today. Pausing until tomorrow.")
+            save_state(state)
+            continue
+        
         state["cycles"] = state.get("cycles", 0) + 1
         state = update_needs(state)
 
