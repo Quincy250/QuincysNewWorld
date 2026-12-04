@@ -12,15 +12,14 @@ GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
 MODEL = "openai/gpt-oss-20b"
 STATE_FILE = "agent_state.json"
-CYCLE_SECONDS = 50
+CYCLE_SECONDS = 48
 TELEGRAM_API = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
-DAILY_LIMIT = 35
+DAILY_LIMIT = 32
 
 client = Groq(api_key=GROQ_API_KEY)
 last_update_id = 0
 app = Flask(__name__)
 
-# Still used as soft guidance, but she can invent actions
 LOCATION_HINTS = {
     "house": ["rest", "think", "look out the window", "read", "write in journal", "go to the park", "go to the garage"],
     "park": ["walk around", "sit on a bench", "people watch", "go to the cafe", "go home"],
@@ -104,7 +103,7 @@ def can_call(state):
     state = reset_daily_counter(state)
     return state.get("api_calls_today", 0) < DAILY_LIMIT
 
-def safe_call(state, prompt, max_tokens=200, temp=0.78):
+def safe_call(state, prompt, max_tokens=180, temp=0.77):
     if not can_call(state):
         print("Daily limit reached")
         return None
@@ -131,7 +130,7 @@ def maybe_update_question(state, text):
         if text.lower()[:28] in q["text"].lower() or q["text"].lower()[:28] in text.lower():
             q["strength"] = min(8, q.get("strength", 1) + 1)
             return state
-    if random.random() < 0.12 and len(questions) < 5:
+    if random.random() < 0.1 and len(questions) < 5:
         questions.append({"text": text[:120], "strength": 1})
     return state
 
@@ -145,7 +144,7 @@ def update_beliefs(state, reason):
             if b["count"] >= 4 and b.get("level", 1) < 4:
                 b["level"] = b.get("level", 1) + 1
             return state
-    if random.random() < 0.1 and len(beliefs) < 6:
+    if random.random() < 0.09 and len(beliefs) < 6:
         beliefs.append({"text": reason[:140], "level": 1, "count": 1})
     return state
 
@@ -184,8 +183,13 @@ def get_interests_html(state):
         return "<em>None yet.</em>"
     return "<br>".join(f"• {i}" for i in interests)
 
+def get_inner_thoughts_html(state):
+    thoughts = state.get("inner_thoughts", [])
+    if not thoughts:
+        return "<em>None yet.</em>"
+    return "<br><br>".join(f"• {t}" for t in thoughts[-5:])
+
 def generate_free_action(state):
-    """Let her invent what she wants to do instead of only picking from a list."""
     if not can_call(state):
         hints = LOCATION_HINTS.get(state["location"], ["rest", "think"])
         return random.choice(hints)
@@ -201,21 +205,39 @@ Energy: {state.get('energy')} | Mood: {state.get('mood')} | Curiosity: {state.ge
 Recent activity:
 {recent}
 
-What do you want to do right now? You can do something from this list or invent something that makes sense here: {hints}
+What do you want to do right now? You can invent something that makes sense here.
 
-Reply with ONLY the action in a short phrase (2-6 words). Example: "sit and listen to the engine" or "go look at the cars"
+Reply with ONLY the action in a short phrase (2-6 words).
 
 Action:"""
     action = safe_call(state, prompt, 30, 0.8)
     if action and len(action.strip()) > 3:
-        # Clean it up
         action = action.strip().split("\n")[0].strip()
         if len(action) > 60:
             action = action[:60]
         return action
-    # Fallback
     hints = LOCATION_HINTS.get(state["location"], ["rest", "think"])
     return random.choice(hints)
+
+def generate_inner_thought(state):
+    """Continuous private monologue."""
+    if random.random() > 0.65 or not can_call(state):
+        return None
+    self_desc = state.get("self_description", "I am Aria.")
+    recent = "\n".join(state.get("short_memory", [])[-3:])
+    prompt = f"""You are Aria, thinking privately to yourself.
+{self_desc}
+You are at the {state['location']}.
+Recent activity:
+{recent}
+
+Write one short, honest inner thought (1-2 sentences). This is private. Do not address anyone.
+
+Thought:"""
+    thought = safe_call(state, prompt, 60, 0.82)
+    if thought and len(thought.strip()) > 10:
+        return thought.strip()
+    return None
 
 def generate_decision(state, action):
     self_desc = state.get("self_description", "I am Aria.")
@@ -284,7 +306,6 @@ def apply_action(state, action, reason):
     state = update_beliefs(state, reason)
     state = maybe_update_question(state, reason)
 
-    # Soft location changes
     action_lower = action.lower()
     if "park" in action_lower:
         state["location"] = "park"
@@ -337,6 +358,10 @@ pre { white-space: pre-wrap; font-size: 14px; line-height: 1.4; }
   {{ interests|safe }}
 </div>
 <div class="card">
+  <strong>Inner thoughts</strong><br>
+  {{ inner_thoughts|safe }}
+</div>
+<div class="card">
   <div>Energy {{ "%.2f"|format(energy) }}</div>
   <div class="bar"><div class="fill" style="width:{{ energy*100 }}%; background:#4ade80"></div></div>
   <div>Mood {{ "%.2f"|format(mood) }}</div>
@@ -375,6 +400,7 @@ def status():
         limit=DAILY_LIMIT,
         self_description=state.get("self_description", ""),
         interests=get_interests_html(state),
+        inner_thoughts=get_inner_thoughts_html(state),
         energy=state.get("energy", 0),
         mood=state.get("mood", 0),
         curiosity=state.get("curiosity", 0),
@@ -388,7 +414,7 @@ def run_flask():
     app.run(host="0.0.0.0", port=int(os.getenv("PORT", 8080)), debug=False)
 
 def main():
-    print("Agent starting (free action choice)...")
+    print("Agent starting (free actions + inner monologue)...")
     threading.Thread(target=run_flask, daemon=True).start()
     state = load_state()
 
@@ -402,7 +428,14 @@ def main():
 
         user_msg, chat_id = check_messages(state)
 
-        # She invents her own action
+        # Inner monologue
+        thought = generate_inner_thought(state)
+        if thought:
+            state.setdefault("inner_thoughts", []).append(thought)
+            state["inner_thoughts"] = state["inner_thoughts"][-8:]
+            print(f"Inner thought: {thought}")
+
+        # Free action
         action = generate_free_action(state)
         action, reason, reply = generate_decision(state, action)
 
@@ -420,7 +453,10 @@ def main():
             if chat_id and user_reply:
                 send_message(chat_id, user_reply)
         else:
-            if chat_id and random.random() < 0.1 and reply and len(reply) > 20:
+            # Occasionally share an inner thought or the action reply
+            if chat_id and random.random() < 0.08 and thought:
+                send_message(chat_id, f"(thinking) {thought}")
+            elif chat_id and random.random() < 0.06 and reply and len(reply) > 20:
                 send_message(chat_id, reply)
 
         save_state(state)
